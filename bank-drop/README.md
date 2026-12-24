@@ -1,0 +1,110 @@
+# bank-drop
+
+A collection point for monthly bank downloads, so budgeting works without Plaid.
+
+- `POST /upload` takes files from an iOS Shortcut. Statement PDFs go into Papra's
+  ingestion folder (no Papra API key, and it works while Papra is down). QFX, OFX, QBO and
+  CSV exports are kept as raw files and parsed into SQLite.
+- `POST /mcp` is a read-only MCP server (Streamable HTTP, stateless, like
+  maildir-mcp-server) that lets Claude ask about accounts, coverage, transactions, totals
+  and possible duplicates.
+
+```
+cargo build --release
+bank-drop serve --store /srv/bank-drop --papra-dir /srv/papra/ingestion/<org id>
+```
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `serve` | HTTP on `127.0.0.1:1214` (`--http ADDR` to change) |
+| `ingest FILE...` | Same as uploading, from the command line; good for a one-time backfill |
+| `rebuild` | Re-creates `bank.db` from the store; run it after adding a CSV profile |
+
+Settings can come from flags or the environment: `BANK_DROP_STORE`, `PAPRA_INGESTION_DIR`,
+`BANK_DROP_KEEP_PDFS=1` (also keep PDFs in the store), `BANK_DROP_HTTP`,
+`BANK_DROP_MAX_UPLOAD_MB` (default 25), `UPLOAD_TOKEN` and `MCP_TOKEN` (optional bearer
+tokens, required when binding to a non-loopback address), `MCP_HTTP_ALLOWED_ORIGINS`.
+
+## Store layout
+
+Put the store on an encrypted volume; the service holds no encryption keys.
+
+```
+raw/<institution>/<acct-last4>/<sha256-12>_<name>   export files, never edited
+unknown/                                            CSVs no profile matched yet, QIF
+rejected/                                           other types, files that failed to parse
+pdf/                                                PDFs, only with BANK_DROP_KEEP_PDFS or no Papra folder
+pdf-sent.log                                        one line per PDF handed to Papra
+bank.db                                             SQLite, rebuildable from the files above
+profiles.toml                                       CSV layouts and category rules (examples/)
+decisions.toml                                      your answers on possible duplicates (examples/)
+```
+
+The bank and account come from the file itself (OFX `<FI>`, `BANKACCTFROM`/`CCACCTFROM`;
+a matching CSV profile), so uploads need no routing. Full account numbers stay in the raw
+files; the database and the MCP tools only use a hash and the last four digits.
+
+## Duplicates
+
+| Case | Caught by | Result |
+| --- | --- | --- |
+| Same file again | SHA-256 | Ignored |
+| Overlapping QFX/OFX downloads | `FITID` within the account | Merged |
+| Overlapping CSV downloads | Account, date, amount, cleaned payee and its count among identical rows in the file | Merged; two real identical purchases on one day stay two |
+| One account as both QFX and CSV | Same account and amount, similar payee, within 3 days | Flagged (`cross_format`) |
+| Bank changed the id (pending, then posted) | Same, different `FITID` | Flagged (`id_changed`) |
+| Two identical rows in one file | Same date, amount and payee | Flagged (`same_file`): a real double charge, or two purchases |
+
+Nothing is hidden until you decide. `list_possible_duplicates` gives each pair's ids; add a
+`[[decision]]` to `decisions.toml` with `verdict = "same"` (b leaves the totals) or
+`"keep_both"`. Decisions are keyed on content-derived ids, so they survive `rebuild`.
+
+Transfers between your own accounts (equal and opposite amounts, different accounts, within
+3 days) are marked and kept out of income and spending.
+
+## MCP tools
+
+`list_accounts`, `coverage` (days covered and missing per account for a month),
+`list_transactions`, `summarize`, `compare_months`, `list_files`,
+`list_possible_duplicates`. Prompts: `monthly_review`, `subscription_check`.
+
+## Papra
+
+Turn on folder ingestion and point `--papra-dir` at your organization's folder:
+
+```
+INGESTION_FOLDER_IS_ENABLED=true
+INGESTION_FOLDER_ROOT_PATH=/srv/papra/ingestion    # bank-drop writes to <root>/<org id>/
+```
+
+PDFs are written as `.<name>.partial` and then renamed. Add `**/*.partial` to
+`INGESTION_FOLDER_IGNORED_PATTERNS`; setting that variable replaces Papra's defaults, so
+copy the default list in as well.
+
+## Cloudflare
+
+Same pattern as maildir-mcp-server: bind to loopback, point cloudflared at it, and put two
+Access applications on the hostname, split by path:
+
+- `/upload`: a Service Auth policy that allows only the Shortcut's service token.
+- `/mcp`: the login policy your other Claude connectors use.
+
+## iOS Shortcut
+
+1. Receive files from the Share Sheet.
+2. Repeat with each item: Get Contents of URL, `https://<host>/upload`, method POST,
+   request body Form, field `file` = Repeat Item, headers `CF-Access-Client-Id` and
+   `CF-Access-Client-Secret`.
+3. Optional: a Choose from List of banks sent as field `institution` (a hint for CSVs).
+4. Show Notification with the result; it reads like
+   `nov.qfx: Card 9012 (Example Bank), 2026-11-01 to 2026-11-30: 41 new, 6 already had, 1 to review`.
+
+## Not done yet
+
+- Checking the `Cf-Access-Jwt-Assertion` header in the service itself (mail-indexer's
+  `cf_access.rs` can be reused); today it relies on Access plus the loopback bind and
+  optional bearer tokens.
+- QIF parsing (files are kept in `unknown/`).
+- A review page for duplicate decisions.

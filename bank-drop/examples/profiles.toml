@@ -1,0 +1,27 @@
+# Copy to <store>/profiles.toml and edit. Changes are picked up on the next request.
+# After adding a CSV profile, run `bank-drop rebuild` so files waiting in unknown/ are parsed.
+
+# One block per bank CSV layout. Use the full account number in `account` so a CSV and a
+# QFX for the same account are recognised as one account.
+[[csv]]
+name = "example-credit-union"
+institution = "Example Credit Union"
+account = "000123456789"
+account_type = "checking"          # or savings, credit_card, ...
+match_header = ["Date", "Description", "Amount", "Balance"]
+# match_filename = "export_"       # optional, case-insensitive substring of the file name
+date_column = "Date"
+date_format = "%m/%d/%Y"           # %Y %y %m %d %b; other characters are literal
+amount_column = "Amount"           # signed; or use debit_column / credit_column
+payee_column = "Description"
+# memo_column = "Memo"
+# negate = true                    # if the bank shows purchases as positive numbers
+
+# Category rules: first match wins, case-insensitive substring of the payee.
+[[category]]
+name = "Groceries"
+contains = ["KROGER", "GIANT EAGLE", "MARC'S", "ALDI"]
+
+[[category]]
+name = "Fuel"
+contains = ["SHELL", "SPEEDWAY", "SUNOCO"]

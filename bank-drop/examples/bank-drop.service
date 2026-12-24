@@ -1,0 +1,23 @@
+# /etc/systemd/system/bank-drop.service
+[Unit]
+Description=bank-drop: bank export collection point and MCP server
+After=network-online.target
+
+[Service]
+User=bankdrop
+# The store should be on the encrypted volume; Papra's ingestion folder must be writable.
+Environment=BANK_DROP_STORE=/srv/bank-drop
+Environment=PAPRA_INGESTION_DIR=/srv/papra/ingestion/<organization id>
+Environment=BANK_DROP_HTTP=127.0.0.1:1214
+# Cloudflare Access authenticates; browsers reaching /mcp come through it.
+Environment=MCP_HTTP_ALLOWED_ORIGINS=*
+ExecStart=/usr/local/bin/bank-drop serve
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/bank-drop /srv/papra/ingestion
+
+[Install]
+WantedBy=multi-user.target

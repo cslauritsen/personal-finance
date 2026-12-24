@@ -1,0 +1,3 @@
+[workspace]
+members = ["bank-drop"]
+resolver = "3"
