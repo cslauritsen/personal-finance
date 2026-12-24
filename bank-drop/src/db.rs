@@ -1,0 +1,945 @@
+//! SQLite database: files received, accounts, transactions, possible duplicates.
+//!
+//! The database is derived data. Everything in it can be rebuilt from the raw store,
+//! `pdf-sent.log` and `decisions.toml` (see `bank-drop rebuild`), so nothing you decide
+//! lives only here.
+//!
+//! Duplicate handling:
+//! - The same file twice is caught by its SHA-256 before it gets here.
+//! - Each transaction gets a stable id (`tid`) from its content: `FITID` within the account
+//!   for OFX, or account + date + amount + cleaned payee + its count among identical rows in
+//!   that file for CSV. Re-importing an overlapping download inserts nothing new.
+//! - After an import, each new transaction is compared with others in the same account:
+//!   same amount, dates within [`DUP_WINDOW_DAYS`], similar payee. Matches are written to
+//!   `dup_candidates` for a human to decide; nothing is hidden until `decisions.toml` says
+//!   the pair is the same transaction.
+
+use crate::model::{self, AccountKey, Format, ParsedAccount, ParsedFile};
+use crate::profiles::Profiles;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Two rows this many days apart or closer can be flagged as one transaction.
+pub const DUP_WINDOW_DAYS: i64 = 3;
+/// Transfers between your own accounts are paired within this many days.
+pub const TRANSFER_WINDOW_DAYS: i64 = 3;
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    sha256 TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    path TEXT,
+    kind TEXT NOT NULL,          -- pdf, ofx, csv, qif, other
+    status TEXT NOT NULL,        -- parsed, sent_to_papra, held, unknown, rejected, error
+    detail TEXT,
+    received_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY,
+    akey TEXT NOT NULL UNIQUE,
+    institution TEXT NOT NULL,
+    acct_type TEXT NOT NULL,
+    last4 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS coverage (
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    start TEXT NOT NULL,
+    end TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS txns (
+    id INTEGER PRIMARY KEY,
+    tid TEXT NOT NULL UNIQUE,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    date TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    payee TEXT NOT NULL,
+    norm_payee TEXT NOT NULL,
+    memo TEXT,
+    category TEXT NOT NULL DEFAULT 'Uncategorized',
+    fitid TEXT,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    line INTEGER NOT NULL,
+    format TEXT NOT NULL,
+    dup_of INTEGER REFERENCES txns(id),   -- set when decisions.toml says it's the same as another
+    transfer INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS txns_account_date ON txns(account_id, date);
+CREATE INDEX IF NOT EXISTS txns_date ON txns(date);
+CREATE TABLE IF NOT EXISTS dup_candidates (
+    a INTEGER NOT NULL REFERENCES txns(id),
+    b INTEGER NOT NULL REFERENCES txns(id),
+    reason TEXT NOT NULL,        -- same_file, cross_format, id_changed
+    verdict TEXT,                -- NULL (waiting), same, keep_both
+    PRIMARY KEY (a, b)
+);
+"#;
+
+pub struct Db {
+    pub conn: Connection,
+}
+
+/// What one import added.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ImportStats {
+    pub new: usize,
+    pub already_had: usize,
+    pub flagged: usize,
+    /// Per account: (label, first date, last date).
+    pub accounts: Vec<(String, String, String)>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Decisions {
+    #[serde(default)]
+    pub decision: Vec<Decision>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    /// Public transaction ids (`t_...`) as list_possible_duplicates shows them.
+    pub a: String,
+    pub b: String,
+    /// `same`: b is the same transaction as a and is left out of totals. `keep_both`.
+    pub verdict: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Decisions {
+    pub fn load(path: &Path) -> Result<Decisions, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Decisions::default()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let d: Decisions = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        for x in &d.decision {
+            if x.verdict != "same" && x.verdict != "keep_both" {
+                return Err(format!(
+                    "{}: verdict must be \"same\" or \"keep_both\", got {:?}",
+                    path.display(),
+                    x.verdict
+                ));
+            }
+        }
+        Ok(d)
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn short_hash(s: &str) -> String {
+    sha256_hex(s.as_bytes())[..16].to_string()
+}
+
+/// Public id for a transaction, as shown to Claude and used in decisions.toml.
+pub fn public_tid(tid: &str) -> String {
+    format!("t_{tid}")
+}
+
+/// Card accounts and bank accounts never share an id space.
+fn type_family(acct_type: &str) -> &'static str {
+    match acct_type {
+        "credit_card" | "creditcard" | "credit" | "card" => "card",
+        _ => "bank",
+    }
+}
+
+/// Stable account key. Built from the account number (not the bank's name, which differs
+/// between QFX and CSV), so a QFX and a CSV for the same account line up when the CSV
+/// profile gives the full account number.
+pub fn account_key(k: &AccountKey) -> String {
+    let id: String = k
+        .acct_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if id.len() >= 6 {
+        short_hash(&format!("{}|{}", type_family(&k.acct_type), id))
+    } else {
+        // A short id from a CSV profile: keep it apart per institution.
+        short_hash(&format!(
+            "{}|{}|{}",
+            type_family(&k.acct_type),
+            k.institution.to_lowercase(),
+            id
+        ))
+    }
+}
+
+pub fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let day = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        model::date_from_day_number(day),
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+pub fn today() -> String {
+    now_rfc3339()[..10].to_string()
+}
+
+pub fn shift_date(iso: &str, days: i64) -> String {
+    model::day_number(iso)
+        .map(|n| model::date_from_day_number(n + days))
+        .unwrap_or_else(|| iso.to_string())
+}
+
+/// Payees close enough to be the same merchant: one contains the other, the first word
+/// matches, or half the words are shared.
+pub fn similar_payee(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    if a == b || a.contains(b) || b.contains(a) {
+        return true;
+    }
+    let wa: Vec<&str> = a.split(' ').collect();
+    let wb: Vec<&str> = b.split(' ').collect();
+    if wa[0] == wb[0] && wa[0].len() >= 3 {
+        return true;
+    }
+    let shared = wa.iter().filter(|w| wb.contains(w)).count();
+    let total = wa.len().max(wb.len());
+    total > 0 && shared * 2 >= total
+}
+
+pub fn format_cents(c: i64) -> String {
+    let sign = if c < 0 { "-" } else { "" };
+    let a = c.unsigned_abs();
+    format!("{sign}{}.{:02}", a / 100, a % 100)
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db, String> {
+        let conn = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| format!("schema: {e}"))?;
+        Ok(Db { conn })
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        Db { conn }
+    }
+
+    pub fn file_by_sha(&self, sha: &str) -> Result<Option<(String, String, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT name, status, received_at FROM files WHERE sha256 = ?1",
+                [sha],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_file(
+        &self,
+        sha: &str,
+        name: &str,
+        path: Option<&str>,
+        kind: &str,
+        status: &str,
+        detail: Option<&str>,
+        received_at: &str,
+    ) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT INTO files (sha256, name, path, kind, status, detail, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![sha, name, path, kind, status, detail, received_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Imports a parsed file already recorded as `file_id`. Runs in one transaction.
+    pub fn import(
+        &mut self,
+        file_id: i64,
+        parsed: &ParsedFile,
+        profiles: &Profiles,
+    ) -> Result<ImportStats, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let db = Db::wrap(&tx);
+        let mut stats = ImportStats::default();
+        let mut new_ids = Vec::new();
+        for acct in &parsed.accounts {
+            let (n, had, ids, label) = db.import_account(file_id, parsed.format, acct, profiles)?;
+            stats.new += n;
+            stats.already_had += had;
+            new_ids.extend(ids);
+            if let Some(l) = label {
+                stats.accounts.push(l);
+            }
+        }
+        for id in &new_ids {
+            stats.flagged += db.flag_duplicates(*id)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(stats)
+    }
+
+    /// A borrowed view, so the import helpers run inside a transaction.
+    fn wrap(conn: &Connection) -> DbRef<'_> {
+        DbRef { conn }
+    }
+
+    /// Re-applies category rules, duplicate decisions and transfer pairing to every row.
+    pub fn refresh(
+        &mut self,
+        profiles: &Profiles,
+        decisions: &Decisions,
+    ) -> Result<Vec<String>, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut warnings = Vec::new();
+        {
+            // Categories.
+            let rows: Vec<(i64, String)> = {
+                let mut st = tx
+                    .prepare("SELECT id, payee FROM txns")
+                    .map_err(|e| e.to_string())?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            let mut up = tx
+                .prepare("UPDATE txns SET category = ?1 WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (id, payee) in rows {
+                up.execute(params![profiles.category_for(&payee), id])
+                    .map_err(|e| e.to_string())?;
+            }
+
+            // Duplicate decisions.
+            tx.execute_batch(
+                "UPDATE txns SET dup_of = NULL; UPDATE dup_candidates SET verdict = NULL;",
+            )
+            .map_err(|e| e.to_string())?;
+            for d in &decisions.decision {
+                let ida = lookup_public(&tx, &d.a)?;
+                let idb = lookup_public(&tx, &d.b)?;
+                let (Some(ida), Some(idb)) = (ida, idb) else {
+                    warnings.push(format!(
+                        "decisions.toml: {} / {} not found, skipped",
+                        d.a, d.b
+                    ));
+                    continue;
+                };
+                if ida == idb {
+                    warnings.push(format!(
+                        "decisions.toml: {} paired with itself, skipped",
+                        d.a
+                    ));
+                    continue;
+                }
+                let (lo, hi) = (ida.min(idb), ida.max(idb));
+                tx.execute(
+                    "INSERT INTO dup_candidates (a, b, reason, verdict) VALUES (?1, ?2, 'manual', ?3)
+                     ON CONFLICT(a, b) DO UPDATE SET verdict = excluded.verdict",
+                    params![lo, hi, d.verdict],
+                )
+                .map_err(|e| e.to_string())?;
+                if d.verdict == "same" {
+                    tx.execute(
+                        "UPDATE txns SET dup_of = ?1 WHERE id = ?2",
+                        params![ida, idb],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+
+            // Transfers between your own accounts: equal and opposite amounts, different
+            // accounts, a few days apart. Greedy, closest dates first.
+            tx.execute("UPDATE txns SET transfer = 0", [])
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<(i64, i64, String, i64)> = {
+                let mut st = tx
+                    .prepare(
+                        "SELECT id, account_id, date, amount_cents FROM txns
+                         WHERE dup_of IS NULL AND amount_cents <> 0 ORDER BY date, id",
+                    )
+                    .map_err(|e| e.to_string())?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            let pairs = pair_transfers(&rows);
+            let mut up = tx
+                .prepare("UPDATE txns SET transfer = 1 WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (a, b) in pairs {
+                up.execute([a]).map_err(|e| e.to_string())?;
+                up.execute([b]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(warnings)
+    }
+}
+
+fn lookup_public(conn: &Connection, public: &str) -> Result<Option<i64>, String> {
+    let tid = public.strip_prefix("t_").unwrap_or(public);
+    conn.query_row("SELECT id FROM txns WHERE tid = ?1", [tid], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+/// Pairs (id, account, date, amount) rows into transfers.
+fn pair_transfers(rows: &[(i64, i64, String, i64)]) -> Vec<(i64, i64)> {
+    let mut by_amount: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        by_amount.entry(r.3).or_default().push(i);
+    }
+    let mut candidates: Vec<(i64, usize, usize)> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.3 >= 0 {
+            continue;
+        }
+        let Some(others) = by_amount.get(&-r.3) else {
+            continue;
+        };
+        let Some(di) = model::day_number(&r.2) else {
+            continue;
+        };
+        for &j in others {
+            let o = &rows[j];
+            if o.1 == r.1 {
+                continue;
+            }
+            let Some(dj) = model::day_number(&o.2) else {
+                continue;
+            };
+            let gap = (dj - di).abs();
+            if gap <= TRANSFER_WINDOW_DAYS {
+                candidates.push((gap, i, j));
+            }
+        }
+    }
+    candidates.sort();
+    let mut used = vec![false; rows.len()];
+    let mut out = Vec::new();
+    for (_, i, j) in candidates {
+        if !used[i] && !used[j] {
+            used[i] = true;
+            used[j] = true;
+            out.push((rows[i].0, rows[j].0));
+        }
+    }
+    out
+}
+
+struct DbRef<'a> {
+    conn: &'a Connection,
+}
+
+type AccountImport = (usize, usize, Vec<i64>, Option<(String, String, String)>);
+
+impl DbRef<'_> {
+    fn account_id(&self, k: &AccountKey) -> Result<i64, String> {
+        Db::account_id_on(self.conn, k)
+    }
+
+    fn import_account(
+        &self,
+        file_id: i64,
+        format: Format,
+        acct: &ParsedAccount,
+        profiles: &Profiles,
+    ) -> Result<AccountImport, String> {
+        let account_id = self.account_id(&acct.key)?;
+        if acct.key.institution != "unknown" {
+            // An earlier file may not have named the bank.
+            self.conn
+                .execute(
+                    "UPDATE accounts SET institution = ?1 WHERE id = ?2 AND institution = 'unknown'",
+                    params![acct.key.institution, account_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let akey = account_key(&acct.key);
+        let mut occurrences: HashMap<(String, i64, String), u32> = HashMap::new();
+        let (mut new, mut had) = (0, 0);
+        let mut ids = Vec::new();
+        let mut ins = self
+            .conn
+            .prepare(
+                "INSERT OR IGNORE INTO txns
+                 (tid, account_id, date, amount_cents, payee, norm_payee, memo, category, fitid, file_id, line, format)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .map_err(|e| e.to_string())?;
+        for t in &acct.transactions {
+            let norm = model::normalize_payee(&t.payee);
+            let key = match &t.fitid {
+                Some(f) if !f.trim().is_empty() => format!("o|{akey}|{}", f.trim()),
+                _ => {
+                    let n = occurrences
+                        .entry((t.date.clone(), t.amount_cents, norm.clone()))
+                        .or_insert(0);
+                    *n += 1;
+                    format!("c|{akey}|{}|{}|{}|{}", t.date, t.amount_cents, norm, n)
+                }
+            };
+            let tid = short_hash(&key);
+            let added = ins
+                .execute(params![
+                    tid,
+                    account_id,
+                    t.date,
+                    t.amount_cents,
+                    t.payee,
+                    norm,
+                    t.memo,
+                    profiles.category_for(&t.payee),
+                    t.fitid,
+                    file_id,
+                    t.line,
+                    format.as_str()
+                ])
+                .map_err(|e| e.to_string())?;
+            if added == 1 {
+                new += 1;
+                ids.push(self.conn.last_insert_rowid());
+            } else {
+                had += 1;
+            }
+        }
+        let first = acct.transactions.iter().map(|t| t.date.as_str()).min();
+        let last = acct.transactions.iter().map(|t| t.date.as_str()).max();
+        let start = acct.start.as_deref().or(first);
+        let end = acct.end.as_deref().or(last);
+        let mut label = None;
+        if let (Some(s), Some(e)) = (start, end) {
+            let (s, e) = if s <= e { (s, e) } else { (e, s) };
+            self.conn
+                .execute(
+                    "INSERT INTO coverage (account_id, file_id, start, end) VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, file_id, s, e],
+                )
+                .map_err(|e| e.to_string())?;
+            // Label from the stored account, which may know the bank's name when this file
+            // (a QBO, say) doesn't.
+            let stored: String = self
+                .conn
+                .query_row(
+                    "SELECT institution FROM accounts WHERE id = ?1",
+                    [account_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let key = AccountKey {
+                institution: stored,
+                ..acct.key.clone()
+            };
+            label = Some((account_label(&key), s.to_string(), e.to_string()));
+        }
+        Ok((new, had, ids, label))
+    }
+
+    /// Compares one new row with the rest of its account and records likely duplicates.
+    fn flag_duplicates(&self, id: i64) -> Result<usize, String> {
+        let (account_id, date, amount, norm, file_id, format): (i64, String, i64, String, i64, String) = self
+            .conn
+            .query_row(
+                "SELECT account_id, date, amount_cents, norm_payee, file_id, format FROM txns WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let lo = shift_date(&date, -DUP_WINDOW_DAYS);
+        let hi = shift_date(&date, DUP_WINDOW_DAYS);
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT id, date, norm_payee, file_id, format FROM txns
+                 WHERE account_id = ?1 AND amount_cents = ?2 AND id <> ?3 AND date BETWEEN ?4 AND ?5",
+            )
+            .map_err(|e| e.to_string())?;
+        let others: Vec<(i64, String, String, i64, String)> = st
+            .query_map(params![account_id, amount, id, lo, hi], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut flagged = 0;
+        for (oid, odate, onorm, ofile, oformat) in others {
+            let reason = if ofile == file_id {
+                // Two rows in one file are only suspicious when they look identical:
+                // a possible double charge by the merchant.
+                if odate != date || onorm != norm {
+                    continue;
+                }
+                "same_file"
+            } else if !similar_payee(&norm, &onorm) {
+                continue;
+            } else if oformat != format {
+                "cross_format"
+            } else {
+                "id_changed"
+            };
+            let (a, b) = (oid.min(id), oid.max(id));
+            flagged += self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO dup_candidates (a, b, reason) VALUES (?1, ?2, ?3)",
+                    params![a, b, reason],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(flagged)
+    }
+}
+
+impl Db {
+    fn account_id_on(conn: &Connection, k: &AccountKey) -> Result<i64, String> {
+        let akey = account_key(k);
+        if let Some(id) = conn
+            .query_row("SELECT id FROM accounts WHERE akey = ?1", [&akey], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(id);
+        }
+        conn.execute(
+            "INSERT INTO accounts (akey, institution, acct_type, last4) VALUES (?1, ?2, ?3, ?4)",
+            params![akey, k.institution, k.acct_type, k.last4()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+}
+
+pub fn account_label(k: &AccountKey) -> String {
+    let kind = match type_family(&k.acct_type) {
+        "card" => "Card".to_string(),
+        _ => {
+            let mut t = k.acct_type.clone();
+            if let Some(f) = t.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            t
+        }
+    };
+    format!("{kind} {} ({})", k.last4(), k.institution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ParsedTxn;
+
+    fn txn(fitid: Option<&str>, date: &str, cents: i64, payee: &str, line: u32) -> ParsedTxn {
+        ParsedTxn {
+            fitid: fitid.map(String::from),
+            date: date.into(),
+            amount_cents: cents,
+            payee: payee.into(),
+            memo: None,
+            line,
+        }
+    }
+
+    fn file(format: Format, acct_id: &str, acct_type: &str, txns: Vec<ParsedTxn>) -> ParsedFile {
+        ParsedFile {
+            format,
+            accounts: vec![ParsedAccount {
+                key: AccountKey {
+                    institution: "Example Bank".into(),
+                    fid: None,
+                    acct_type: acct_type.into(),
+                    acct_id: acct_id.into(),
+                },
+                start: None,
+                end: None,
+                transactions: txns,
+            }],
+        }
+    }
+
+    fn add(db: &mut Db, sha: &str, f: &ParsedFile) -> ImportStats {
+        let id = db
+            .add_file(
+                sha,
+                "x",
+                None,
+                f.format.as_str(),
+                "parsed",
+                None,
+                "2026-12-24T00:00:00Z",
+            )
+            .unwrap();
+        db.import(id, f, &Profiles::default()).unwrap()
+    }
+
+    fn candidates(db: &Db) -> Vec<String> {
+        let mut st = db
+            .conn
+            .prepare("SELECT reason FROM dup_candidates ORDER BY a, b")
+            .unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn overlapping_ofx_merges_on_fitid() {
+        let mut db = Db::open_in_memory();
+        let a = file(
+            Format::Ofx,
+            "000123456789",
+            "checking",
+            vec![
+                txn(Some("A1"), "2026-11-01", -500, "KROGER #512", 10),
+                txn(Some("A2"), "2026-11-03", -1200, "SHELL OIL 1234567", 20),
+            ],
+        );
+        let b = file(
+            Format::Ofx,
+            "000123456789",
+            "checking",
+            vec![
+                txn(Some("A2"), "2026-11-03", -1200, "SHELL OIL 1234567", 10),
+                txn(Some("A3"), "2026-11-05", 250000, "PAYROLL", 20),
+            ],
+        );
+        let s1 = add(&mut db, "f1", &a);
+        let s2 = add(&mut db, "f2", &b);
+        assert_eq!((s1.new, s1.already_had), (2, 0));
+        assert_eq!((s2.new, s2.already_had, s2.flagged), (1, 1, 0));
+    }
+
+    #[test]
+    fn overlapping_csv_keeps_two_real_coffees() {
+        let mut db = Db::open_in_memory();
+        let rows = || {
+            vec![
+                txn(None, "2026-11-02", -450, "SQ *COFFEE", 2),
+                txn(None, "2026-11-02", -450, "SQ *COFFEE", 3),
+            ]
+        };
+        let s1 = add(
+            &mut db,
+            "f1",
+            &file(Format::Csv, "000123456789", "checking", rows()),
+        );
+        let s2 = add(
+            &mut db,
+            "f2",
+            &file(Format::Csv, "000123456789", "checking", rows()),
+        );
+        assert_eq!(s1.new, 2);
+        // Flagged as a possible double charge, for a human to confirm.
+        assert_eq!(s1.flagged, 1);
+        assert_eq!((s2.new, s2.already_had), (0, 2));
+        assert_eq!(candidates(&db), vec!["same_file"]);
+    }
+
+    #[test]
+    fn flags_cross_format_and_changed_ids() {
+        let mut db = Db::open_in_memory();
+        add(
+            &mut db,
+            "f1",
+            &file(
+                Format::Ofx,
+                "000123456789",
+                "credit_card",
+                vec![txn(Some("P1"), "2026-11-10", -2599, "AMAZON MKTPL*AB12", 5)],
+            ),
+        );
+        // Same account as CSV, a day later, slightly different payee text.
+        let s = add(
+            &mut db,
+            "f2",
+            &file(
+                Format::Csv,
+                "000123456789",
+                "credit_card",
+                vec![txn(None, "2026-11-11", -2599, "AMAZON MKTPL", 2)],
+            ),
+        );
+        assert_eq!(s.flagged, 1);
+        // Pending then posted: new FITID.
+        let s = add(
+            &mut db,
+            "f3",
+            &file(
+                Format::Ofx,
+                "000123456789",
+                "credit_card",
+                vec![txn(Some("P9"), "2026-11-12", -2599, "AMAZON MKTPL*AB12", 5)],
+            ),
+        );
+        assert_eq!(s.flagged, 2);
+        let mut c = candidates(&db);
+        c.sort();
+        assert_eq!(c, vec!["cross_format", "cross_format", "id_changed"]);
+    }
+
+    #[test]
+    fn unrelated_rows_are_not_flagged() {
+        let mut db = Db::open_in_memory();
+        add(
+            &mut db,
+            "f1",
+            &file(
+                Format::Ofx,
+                "000123456789",
+                "checking",
+                vec![txn(Some("A1"), "2026-11-01", -500, "KROGER", 1)],
+            ),
+        );
+        let s = add(
+            &mut db,
+            "f2",
+            &file(
+                Format::Ofx,
+                "000123456789",
+                "checking",
+                vec![
+                    txn(Some("B1"), "2026-11-02", -500, "SHELL OIL", 1),
+                    txn(Some("B2"), "2026-11-09", -500, "KROGER", 2),
+                ],
+            ),
+        );
+        assert_eq!(s.flagged, 0);
+    }
+
+    #[test]
+    fn decisions_hide_duplicates_and_transfers_pair() {
+        let mut db = Db::open_in_memory();
+        add(
+            &mut db,
+            "f1",
+            &file(
+                Format::Ofx,
+                "000123456789",
+                "checking",
+                vec![
+                    txn(Some("A1"), "2026-11-01", -50000, "ONLINE PMT CARD 9012", 1),
+                    txn(Some("A2"), "2026-11-04", -999, "NETFLIX", 2),
+                ],
+            ),
+        );
+        add(
+            &mut db,
+            "f2",
+            &file(
+                Format::Ofx,
+                "000111119012",
+                "credit_card",
+                vec![txn(Some("C1"), "2026-11-02", 50000, "PAYMENT THANK YOU", 1)],
+            ),
+        );
+        add(
+            &mut db,
+            "f3",
+            &file(
+                Format::Ofx,
+                "000123456789",
+                "checking",
+                vec![txn(Some("A9"), "2026-11-05", -999, "NETFLIX", 1)],
+            ),
+        );
+        let tids: Vec<String> = {
+            let mut st = db
+                .conn
+                .prepare("SELECT tid FROM txns WHERE payee = 'NETFLIX' ORDER BY id")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let decisions = Decisions {
+            decision: vec![Decision {
+                a: public_tid(&tids[0]),
+                b: public_tid(&tids[1]),
+                verdict: "same".into(),
+                note: None,
+            }],
+        };
+        let warnings = db.refresh(&Profiles::default(), &decisions).unwrap();
+        assert!(warnings.is_empty());
+        let hidden: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM txns WHERE dup_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden, 1);
+        let transfers: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM txns WHERE transfer = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(transfers, 2);
+        let verdict: String = db
+            .conn
+            .query_row("SELECT verdict FROM dup_candidates", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(verdict, "same");
+    }
+
+    #[test]
+    fn helpers() {
+        assert!(similar_payee("AMAZON MKTPL AB12", "AMAZON MKTPL"));
+        assert!(!similar_payee("KROGER", "SHELL OIL"));
+        assert_eq!(format_cents(-4217), "-42.17");
+        assert_eq!(format_cents(5), "0.05");
+        assert_eq!(shift_date("2026-03-01", -1), "2026-02-28");
+        let k = |t: &str, id: &str, inst: &str| AccountKey {
+            institution: inst.into(),
+            fid: None,
+            acct_type: t.into(),
+            acct_id: id.into(),
+        };
+        assert_eq!(
+            account_key(&k("checking", "000123456789", "A")),
+            account_key(&k("savings", "000-123-456-789", "B"))
+        );
+        assert_ne!(
+            account_key(&k("checking", "1234", "A")),
+            account_key(&k("checking", "1234", "B"))
+        );
+        assert_eq!(
+            account_label(&k("credit_card", "4111000011119012", "Bank")),
+            "Card 9012 (Bank)"
+        );
+    }
+}

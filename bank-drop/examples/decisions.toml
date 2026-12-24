@@ -1,0 +1,9 @@
+# Copy to <store>/decisions.toml. One block per pair from list_possible_duplicates.
+# verdict = "same": b is the same transaction as a and is left out of totals.
+# verdict = "keep_both": two real transactions; the pair stops being flagged.
+
+[[decision]]
+a = "t_2b2d389f786ce47b"
+b = "t_3c17c7c8ada64074"
+verdict = "same"
+note = "pending then posted"

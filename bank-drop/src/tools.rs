@@ -1,0 +1,656 @@
+//! MCP tools and prompts. Every tool only reads the database.
+
+use crate::db::{self, format_cents};
+use crate::intake::App;
+use crate::model;
+use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
+use serde_json::{Value, json};
+
+pub fn definitions() -> Value {
+    let ro = json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
+    let range = json!({
+        "month": { "type": "string", "description": "YYYY-MM; overrides since/until" },
+        "since": { "type": "string", "description": "First day, YYYY-MM-DD" },
+        "until": { "type": "string", "description": "Last day, YYYY-MM-DD" }
+    });
+    let with = |extra: Value| {
+        let mut p = range.clone();
+        if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(e.clone());
+        }
+        p
+    };
+    json!([
+        {
+            "name": "list_accounts",
+            "description": "Accounts seen in uploaded exports: bank, type, last 4 digits, first and last date covered, last file received, and transaction count. Full account numbers are never shown.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": ro
+        },
+        {
+            "name": "coverage",
+            "description": "For one month, which days each account's uploaded files cover and which days are missing (up to today). Use it to check the monthly download checklist before summarizing.",
+            "inputSchema": { "type": "object", "properties": {
+                "month": { "type": "string", "description": "YYYY-MM (default: last month)" }
+            } },
+            "annotations": ro
+        },
+        {
+            "name": "list_transactions",
+            "description": "Transactions, newest first. Amounts are negative for money out. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
+            "inputSchema": { "type": "object", "properties": with(json!({
+                "account": { "type": "string", "description": "Last 4 digits, or part of the bank name" },
+                "category": { "type": "string" },
+                "text": { "type": "string", "description": "Case-insensitive match in payee or memo" },
+                "min_amount": { "type": "number" },
+                "max_amount": { "type": "number" },
+                "include_duplicates": { "type": "boolean" },
+                "include_transfers": { "type": "boolean", "description": "Default true" },
+                "limit": { "type": "integer", "description": "Default 100, max 1000" },
+                "offset": { "type": "integer" }
+            })) },
+            "annotations": ro
+        },
+        {
+            "name": "summarize",
+            "description": "Totals for a month or date range: money in, money out and transfers between your own accounts kept apart, grouped by category, payee or account. Says how many rows are still waiting on a duplicate decision.",
+            "inputSchema": { "type": "object", "properties": with(json!({
+                "group_by": { "type": "string", "enum": ["category", "payee", "account"], "description": "Default category" },
+                "account": { "type": "string" },
+                "top": { "type": "integer", "description": "Groups to return per side (default 25)" }
+            })) },
+            "annotations": ro
+        },
+        {
+            "name": "compare_months",
+            "description": "Two months side by side by category (spending and income, transfers excluded), with the change.",
+            "inputSchema": { "type": "object", "properties": {
+                "a": { "type": "string", "description": "YYYY-MM" },
+                "b": { "type": "string", "description": "YYYY-MM" }
+            }, "required": ["a", "b"] },
+            "annotations": ro
+        },
+        {
+            "name": "list_files",
+            "description": "Files received, newest first: parsed, sent to Papra, waiting for a CSV profile (unknown), rejected, or failed, with the reason. Also shows problems in profiles.toml or decisions.toml.",
+            "inputSchema": { "type": "object", "properties": {
+                "status": { "type": "string", "description": "parsed, sent_to_papra, held, unknown, rejected, error" },
+                "limit": { "type": "integer", "description": "Default 50" }
+            } },
+            "annotations": ro
+        },
+        {
+            "name": "list_possible_duplicates",
+            "description": "Pairs of transactions that may be the same one (same account and amount, similar payee, a few days apart) or a merchant charging twice. Each pair has ids for decisions.toml. Waiting pairs only unless include_decided is true.",
+            "inputSchema": { "type": "object", "properties": {
+                "include_decided": { "type": "boolean" },
+                "limit": { "type": "integer", "description": "Default 50" }
+            } },
+            "annotations": ro
+        }
+    ])
+}
+
+pub fn call(app: &App, name: &str, args: &Value) -> Result<Value, String> {
+    let c = &app.db.conn;
+    match name {
+        "list_accounts" => list_accounts(c),
+        "coverage" => coverage(c, args),
+        "list_transactions" => list_transactions(c, args),
+        "summarize" => summarize(c, args),
+        "compare_months" => compare_months(c, args),
+        "list_files" => list_files(app, args),
+        "list_possible_duplicates" => list_dups(c, args),
+        _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+fn s<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+    args.get(k)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn int(args: &Value, k: &str, default: i64, max: i64) -> i64 {
+    args.get(k)
+        .and_then(Value::as_i64)
+        .unwrap_or(default)
+        .clamp(0, max)
+}
+
+fn cents_arg(args: &Value, k: &str) -> Option<i64> {
+    args.get(k)
+        .and_then(Value::as_f64)
+        .map(|f| (f * 100.0).round() as i64)
+}
+
+/// First and last day of `YYYY-MM`.
+fn month_bounds(m: &str) -> Result<(String, String), String> {
+    let bad = || format!("month must be YYYY-MM, got {m:?}");
+    let (y, mo) = m.split_once('-').ok_or_else(bad)?;
+    let y: i32 = y.parse().map_err(|_| bad())?;
+    let mo: u32 = mo.parse().map_err(|_| bad())?;
+    let first = model::iso_date(y, mo, 1).map_err(|_| bad())?;
+    let last = model::iso_date(y, mo, model::days_in_month(y, mo)).map_err(|_| bad())?;
+    Ok((first, last))
+}
+
+fn last_month() -> String {
+    let t = db::today();
+    let y: i32 = t[..4].parse().unwrap_or(2026);
+    let m: u32 = t[5..7].parse().unwrap_or(1);
+    if m == 1 {
+        format!("{}-12", y - 1)
+    } else {
+        format!("{y}-{:02}", m - 1)
+    }
+}
+
+fn check_date(d: &str) -> Result<String, String> {
+    match model::day_number(d) {
+        Some(n) if model::date_from_day_number(n) == d => Ok(d.to_string()),
+        _ => Err(format!("dates must be YYYY-MM-DD, got {d:?}")),
+    }
+}
+
+/// (since, until) from month / since / until.
+fn range(args: &Value) -> Result<(Option<String>, Option<String>), String> {
+    if let Some(m) = s(args, "month") {
+        let (a, b) = month_bounds(m)?;
+        return Ok((Some(a), Some(b)));
+    }
+    Ok((
+        s(args, "since").map(check_date).transpose()?,
+        s(args, "until").map(check_date).transpose()?,
+    ))
+}
+
+/// Builds the shared WHERE clause for transaction queries.
+struct Filter {
+    sql: Vec<String>,
+    params: Vec<SqlValue>,
+}
+
+impl Filter {
+    fn new() -> Filter {
+        Filter {
+            sql: vec!["1 = 1".into()],
+            params: Vec::new(),
+        }
+    }
+    fn add(&mut self, clause: &str, vals: Vec<SqlValue>) {
+        self.sql.push(clause.to_string());
+        self.params.extend(vals);
+    }
+    fn range(&mut self, args: &Value) -> Result<(), String> {
+        let (a, b) = range(args)?;
+        if let Some(a) = a {
+            self.add("t.date >= ?", vec![a.into()]);
+        }
+        if let Some(b) = b {
+            self.add("t.date <= ?", vec![b.into()]);
+        }
+        Ok(())
+    }
+    fn account(&mut self, args: &Value) {
+        if let Some(a) = s(args, "account") {
+            self.add(
+                "(a.last4 = ? OR lower(a.institution) LIKE ?)",
+                vec![
+                    a.to_string().into(),
+                    format!("%{}%", a.to_lowercase()).into(),
+                ],
+            );
+        }
+    }
+    fn where_sql(&self) -> String {
+        self.sql.join(" AND ")
+    }
+}
+
+fn label(inst: &str, ty: &str, last4: &str) -> String {
+    crate::db::account_label(&model::AccountKey {
+        institution: inst.into(),
+        fid: None,
+        acct_type: ty.into(),
+        acct_id: last4.into(),
+    })
+}
+
+fn list_accounts(c: &Connection) -> Result<Value, String> {
+    let mut st = c
+        .prepare(
+            "SELECT a.id, a.institution, a.acct_type, a.last4,
+                    (SELECT MIN(start) FROM coverage WHERE account_id = a.id),
+                    (SELECT MAX(end) FROM coverage WHERE account_id = a.id),
+                    (SELECT MAX(f.received_at) FROM coverage v JOIN files f ON f.id = v.file_id WHERE v.account_id = a.id),
+                    (SELECT COUNT(*) FROM txns WHERE account_id = a.id AND dup_of IS NULL)
+             FROM accounts a ORDER BY a.institution, a.last4",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([], |r| {
+            let inst: String = r.get(1)?;
+            let ty: String = r.get(2)?;
+            let last4: String = r.get(3)?;
+            Ok(json!({
+                "account": label(&inst, &ty, &last4),
+                "institution": inst, "type": ty, "last4": last4,
+                "first_day": r.get::<_, Option<String>>(4)?,
+                "last_day": r.get::<_, Option<String>>(5)?,
+                "last_file_received": r.get::<_, Option<String>>(6)?,
+                "transactions": r.get::<_, i64>(7)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "accounts": rows }))
+}
+
+fn coverage(c: &Connection, args: &Value) -> Result<Value, String> {
+    let month = s(args, "month")
+        .map(String::from)
+        .unwrap_or_else(last_month);
+    let (first, last) = month_bounds(&month)?;
+    let today = db::today();
+    let stop = if last < today {
+        last.clone()
+    } else {
+        today.clone()
+    };
+    if stop < first {
+        return Err(format!("{month} hasn't started yet"));
+    }
+    let accounts: Vec<(i64, String, String, String)> = {
+        let mut st = c
+            .prepare("SELECT id, institution, acct_type, last4 FROM accounts ORDER BY institution, last4")
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let (f0, f1) = (
+        model::day_number(&first).unwrap(),
+        model::day_number(&stop).unwrap(),
+    );
+    let mut out = Vec::new();
+    for (id, inst, ty, last4) in accounts {
+        let mut st = c
+            .prepare("SELECT start, end FROM coverage WHERE account_id = ?1 AND end >= ?2 AND start <= ?3")
+            .map_err(|e| e.to_string())?;
+        let mut spans: Vec<(i64, i64)> = st
+            .query_map(rusqlite::params![id, first, stop], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .filter_map(|(a, b)| {
+                Some((
+                    model::day_number(&a)?.max(f0),
+                    model::day_number(&b)?.min(f1),
+                ))
+            })
+            .collect();
+        spans.sort();
+        let mut merged: Vec<(i64, i64)> = Vec::new();
+        for (a, b) in spans {
+            match merged.last_mut() {
+                Some(m) if a <= m.1 + 1 => m.1 = m.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        let mut gaps = Vec::new();
+        let mut cur = f0;
+        for &(a, b) in &merged {
+            if a > cur {
+                gaps.push((cur, a - 1));
+            }
+            cur = cur.max(b + 1);
+        }
+        if cur <= f1 {
+            gaps.push((cur, f1));
+        }
+        let fmt = |v: &[(i64, i64)]| -> Vec<String> {
+            v.iter()
+                .map(|&(a, b)| {
+                    format!(
+                        "{} to {}",
+                        model::date_from_day_number(a),
+                        model::date_from_day_number(b)
+                    )
+                })
+                .collect()
+        };
+        out.push(json!({
+            "account": label(&inst, &ty, &last4),
+            "complete": gaps.is_empty(),
+            "covered": fmt(&merged),
+            "missing": fmt(&gaps),
+        }));
+    }
+    Ok(json!({ "month": month, "through": stop, "accounts": out }))
+}
+
+fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
+    let mut f = Filter::new();
+    f.range(args)?;
+    f.account(args);
+    if let Some(cat) = s(args, "category") {
+        f.add("lower(t.category) = ?", vec![cat.to_lowercase().into()]);
+    }
+    if let Some(text) = s(args, "text") {
+        let like = format!("%{}%", text.to_lowercase());
+        f.add(
+            "(lower(t.payee) LIKE ? OR lower(coalesce(t.memo, '')) LIKE ?)",
+            vec![like.clone().into(), like.into()],
+        );
+    }
+    if let Some(v) = cents_arg(args, "min_amount") {
+        f.add("t.amount_cents >= ?", vec![v.into()]);
+    }
+    if let Some(v) = cents_arg(args, "max_amount") {
+        f.add("t.amount_cents <= ?", vec![v.into()]);
+    }
+    if !args
+        .get("include_duplicates")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        f.add("t.dup_of IS NULL", vec![]);
+    }
+    if !args
+        .get("include_transfers")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        f.add("t.transfer = 0", vec![]);
+    }
+    let limit = int(args, "limit", 100, 1000);
+    let offset = int(args, "offset", 0, i64::MAX);
+    let sql = format!(
+        "SELECT t.tid, t.date, t.amount_cents, t.payee, t.memo, t.category, t.transfer, t.dup_of IS NOT NULL,
+                a.institution, a.acct_type, a.last4, f.name, t.line,
+                EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL)
+         FROM txns t JOIN accounts a ON a.id = t.account_id JOIN files f ON f.id = t.file_id
+         WHERE {} ORDER BY t.date DESC, t.id DESC LIMIT {limit} OFFSET {offset}",
+        f.where_sql()
+    );
+    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map(params_from_iter(f.params.iter()), |r| {
+            let mut v = json!({
+                "id": db::public_tid(&r.get::<_, String>(0)?),
+                "date": r.get::<_, String>(1)?,
+                "amount": format_cents(r.get(2)?),
+                "payee": r.get::<_, String>(3)?,
+                "category": r.get::<_, String>(5)?,
+                "account": label(&r.get::<_, String>(8)?, &r.get::<_, String>(9)?, &r.get::<_, String>(10)?),
+                "source": format!("{} line {}", r.get::<_, String>(11)?, r.get::<_, i64>(12)?),
+            });
+            if let Some(m) = r.get::<_, Option<String>>(4)? {
+                v["memo"] = json!(m);
+            }
+            if r.get::<_, i64>(6)? == 1 {
+                v["transfer"] = json!(true);
+            }
+            if r.get::<_, bool>(7)? {
+                v["duplicate"] = json!(true);
+            }
+            if r.get::<_, bool>(13)? {
+                v["possible_duplicate"] = json!(true);
+            }
+            Ok(v)
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "count": rows.len(), "offset": offset, "transactions": rows }))
+}
+
+fn summarize(c: &Connection, args: &Value) -> Result<Value, String> {
+    let mut f = Filter::new();
+    f.range(args)?;
+    f.account(args);
+    f.add("t.dup_of IS NULL", vec![]);
+    let group = match s(args, "group_by").unwrap_or("category") {
+        "category" => "t.category",
+        "payee" => "t.norm_payee",
+        "account" => "a.institution || ' ' || a.acct_type || ' ' || a.last4",
+        other => {
+            return Err(format!(
+                "group_by must be category, payee or account, got {other:?}"
+            ));
+        }
+    };
+    let top = int(args, "top", 25, 500);
+    let where_sql = f.where_sql();
+    let totals_sql = format!(
+        "SELECT
+            coalesce(SUM(CASE WHEN t.transfer = 0 AND t.amount_cents > 0 THEN t.amount_cents END), 0),
+            coalesce(SUM(CASE WHEN t.transfer = 0 AND t.amount_cents < 0 THEN t.amount_cents END), 0),
+            coalesce(SUM(CASE WHEN t.transfer = 1 AND t.amount_cents < 0 THEN t.amount_cents END), 0),
+            COUNT(*),
+            coalesce(SUM(EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL)), 0),
+            coalesce(SUM(t.category = 'Uncategorized' AND t.transfer = 0), 0)
+         FROM txns t JOIN accounts a ON a.id = t.account_id WHERE {where_sql}"
+    );
+    let (income, spending, transfers, count, flagged, uncategorized): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = c
+        .query_row(&totals_sql, params_from_iter(f.params.iter()), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let side = |sign: &str| -> Result<Vec<Value>, String> {
+        let sql = format!(
+            "SELECT {group}, SUM(t.amount_cents), COUNT(*) FROM txns t JOIN accounts a ON a.id = t.account_id
+             WHERE {where_sql} AND t.transfer = 0 AND t.amount_cents {sign} 0
+             GROUP BY 1 ORDER BY ABS(SUM(t.amount_cents)) DESC LIMIT {top}"
+        );
+        let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+        st.query_map(params_from_iter(f.params.iter()), |r| {
+            Ok(json!({ "group": r.get::<_, String>(0)?, "total": format_cents(r.get(1)?), "count": r.get::<_, i64>(2)? }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+    };
+    let (since, until) = range(args)?;
+    Ok(json!({
+        "since": since, "until": until,
+        "income": format_cents(income),
+        "spending": format_cents(spending),
+        "net": format_cents(income + spending),
+        "transfers_between_own_accounts": format_cents(-transfers),
+        "transactions": count,
+        "rows_waiting_on_duplicate_decision": flagged,
+        "uncategorized_rows": uncategorized,
+        "spending_by_group": side("<")?,
+        "income_by_group": side(">")?,
+    }))
+}
+
+fn by_category(c: &Connection, month: &str) -> Result<Vec<(String, i64)>, String> {
+    let (a, b) = month_bounds(month)?;
+    let mut st = c
+        .prepare(
+            "SELECT category, SUM(amount_cents) FROM txns
+             WHERE date BETWEEN ?1 AND ?2 AND dup_of IS NULL AND transfer = 0 GROUP BY category",
+        )
+        .map_err(|e| e.to_string())?;
+    st.query_map([a, b], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn compare_months(c: &Connection, args: &Value) -> Result<Value, String> {
+    let ma = s(args, "a").ok_or("a is required")?;
+    let mb = s(args, "b").ok_or("b is required")?;
+    let a = by_category(c, ma)?;
+    let b = by_category(c, mb)?;
+    let mut cats: Vec<String> = a.iter().chain(b.iter()).map(|x| x.0.clone()).collect();
+    cats.sort();
+    cats.dedup();
+    let get = |v: &[(String, i64)], k: &str| v.iter().find(|x| x.0 == k).map_or(0, |x| x.1);
+    let mut rows: Vec<(i64, Value)> = cats
+        .iter()
+        .map(|k| {
+            let (x, y) = (get(&a, k), get(&b, k));
+            ((y - x).abs(), json!({ "category": k, ma: format_cents(x), mb: format_cents(y), "change": format_cents(y - x) }))
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    Ok(json!({ "categories": rows.into_iter().map(|r| r.1).collect::<Vec<_>>() }))
+}
+
+fn list_files(app: &App, args: &Value) -> Result<Value, String> {
+    let limit = int(args, "limit", 50, 1000);
+    let mut sql = String::from("SELECT name, kind, status, detail, received_at, path FROM files");
+    let mut params: Vec<SqlValue> = Vec::new();
+    if let Some(st) = s(args, "status") {
+        sql.push_str(" WHERE status = ?");
+        params.push(st.to_string().into());
+    }
+    sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
+    let mut st = app.db.conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map(params_from_iter(params.iter()), |r| {
+            Ok(json!({
+                "name": r.get::<_, String>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "detail": r.get::<_, Option<String>>(3)?,
+                "received_at": r.get::<_, String>(4)?,
+                "stored_as": r.get::<_, Option<String>>(5)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "config_problems": app.warnings, "files": rows }))
+}
+
+fn list_dups(c: &Connection, args: &Value) -> Result<Value, String> {
+    let limit = int(args, "limit", 50, 500);
+    let decided = args
+        .get("include_decided")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sql = format!(
+        "SELECT d.reason, d.verdict,
+                x.tid, x.date, x.amount_cents, x.payee, fx.name, x.line, x.format,
+                y.tid, y.date, y.amount_cents, y.payee, fy.name, y.line, y.format,
+                a.institution, a.acct_type, a.last4
+         FROM dup_candidates d
+         JOIN txns x ON x.id = d.a JOIN txns y ON y.id = d.b
+         JOIN files fx ON fx.id = x.file_id JOIN files fy ON fy.id = y.file_id
+         JOIN accounts a ON a.id = x.account_id
+         {} ORDER BY y.date DESC LIMIT {limit}",
+        if decided {
+            ""
+        } else {
+            "WHERE d.verdict IS NULL"
+        }
+    );
+    let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
+    let row = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<Value> {
+        Ok(json!({
+            "id": db::public_tid(&r.get::<_, String>(i)?),
+            "date": r.get::<_, String>(i + 1)?,
+            "amount": format_cents(r.get(i + 2)?),
+            "payee": r.get::<_, String>(i + 3)?,
+            "source": format!("{} line {} ({})", r.get::<_, String>(i + 4)?, r.get::<_, i64>(i + 5)?, r.get::<_, String>(i + 6)?),
+        }))
+    };
+    let pairs = st
+        .query_map([], |r| {
+            let reason: String = r.get(0)?;
+            let explain = match reason.as_str() {
+                "same_file" => "two identical rows in one file: either two real purchases or the merchant charged twice",
+                "cross_format" => "same account, amount and merchant from two kinds of export (QFX and CSV)",
+                "id_changed" => "same account, amount and merchant a few days apart with different bank ids, often pending then posted",
+                _ => "added by hand in decisions.toml",
+            };
+            Ok(json!({
+                "account": label(&r.get::<_, String>(16)?, &r.get::<_, String>(17)?, &r.get::<_, String>(18)?),
+                "reason": reason,
+                "explanation": explain,
+                "decision": r.get::<_, Option<String>>(1)?,
+                "a": row(r, 2)?,
+                "b": row(r, 9)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "pairs": pairs,
+        "how_to_decide": "Add to decisions.toml in the store: [[decision]] a = \"<a id>\" b = \"<b id>\" verdict = \"same\" (b is left out of totals) or \"keep_both\". The service picks it up on the next request."
+    }))
+}
+
+pub fn prompts() -> Value {
+    json!([
+        {
+            "name": "monthly_review",
+            "description": "Review a month: missing downloads, spending vs income, biggest changes, uncategorized rows and duplicates to decide.",
+            "arguments": [{ "name": "month", "description": "YYYY-MM (default last month)", "required": false }]
+        },
+        {
+            "name": "subscription_check",
+            "description": "Find repeating charges (subscriptions and memberships) over the last few months.",
+            "arguments": [{ "name": "months", "description": "How many months back (default 6)", "required": false }]
+        }
+    ])
+}
+
+pub fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    let text = match name {
+        "monthly_review" => {
+            let m = s(args, "month")
+                .map(String::from)
+                .unwrap_or_else(last_month);
+            month_bounds(&m)?;
+            format!(
+                "Review my finances for {m}.\n\
+                 1. Call coverage for {m}. If any account has missing days, list them first: I need to download those before the numbers are complete.\n\
+                 2. Call summarize for {m} grouped by category, and compare_months with the month before.\n\
+                 3. Tell me money in, money out and the net, the three categories that changed most, and anything unusual.\n\
+                 4. Call list_possible_duplicates and say which pairs look like real double charges and which look like the same transaction twice.\n\
+                 5. List the biggest Uncategorized payees and suggest [[category]] rules for profiles.toml.\n\
+                 Keep it short and lead with what needs me."
+            )
+        }
+        "subscription_check" => {
+            let n = args
+                .get("months")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                .unwrap_or(6)
+                .clamp(1, 24);
+            let since = db::shift_date(&db::today(), -31 * n);
+            format!(
+                "Find my repeating charges since {since}. Call list_transactions with since={since}, include_transfers=false and a high limit, \
+                 then group money-out rows by payee and look for ones that repeat monthly, yearly or weekly with similar amounts. \
+                 List each with its amount, how often, the last date, and whether the amount went up. Flag any I might have forgotten."
+            )
+        }
+        _ => return Err(format!("unknown prompt: {name}")),
+    };
+    Ok(json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": text } }] }))
+}

@@ -1,0 +1,15 @@
+[package]
+name = "bank-drop"
+version = "0.1.0"
+edition = "2024"
+description = "Receives bank statement PDFs and export files (QFX/OFX/QBO/CSV), hands PDFs to Papra, and serves the transactions to Claude over a read-only MCP endpoint"
+license = "MIT"
+
+[dependencies]
+csv = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = "0.12"
+toml = "0.8"
