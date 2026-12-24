@@ -14,6 +14,21 @@ cargo build --release
 bank-drop serve --store /srv/bank-drop --papra-dir /srv/papra/ingestion/<org id>
 ```
 
+## Docker
+
+```
+echo "PAPRA_ORG_ID=<your Papra organization id>" > bank-drop/.env
+docker compose -f bank-drop/compose.yaml up -d --build
+```
+
+The image runs as uid 10001 with a read-only root filesystem; the store is mounted at
+`/data` and Papra's ingestion root at `/papra-ingestion`. The compose file publishes the
+port on the host's loopback only (for cloudflared on the host) and sets
+`BANK_DROP_BEHIND_PROXY=1`, which lets the service listen on `0.0.0.0` inside the
+container without bearer tokens. `BANK_DROP_DATA` and `PAPRA_INGESTION_ROOT` override the
+host paths (default `/srv/bank-drop` and `/srv/papra/ingestion`). The container health
+check runs `bank-drop health`.
+
 ## Commands
 
 | Command | What it does |
@@ -21,11 +36,13 @@ bank-drop serve --store /srv/bank-drop --papra-dir /srv/papra/ingestion/<org id>
 | `serve` | HTTP on `127.0.0.1:1214` (`--http ADDR` to change) |
 | `ingest FILE...` | Same as uploading, from the command line; good for a one-time backfill |
 | `rebuild` | Re-creates `bank.db` from the store; run it after adding a CSV profile |
+| `health` | Exits 0 if a running server answers `/health` |
 
 Settings can come from flags or the environment: `BANK_DROP_STORE`, `PAPRA_INGESTION_DIR`,
 `BANK_DROP_KEEP_PDFS=1` (also keep PDFs in the store), `BANK_DROP_HTTP`,
 `BANK_DROP_MAX_UPLOAD_MB` (default 25), `UPLOAD_TOKEN` and `MCP_TOKEN` (optional bearer
-tokens, required when binding to a non-loopback address), `MCP_HTTP_ALLOWED_ORIGINS`.
+tokens, required when binding to a non-loopback address unless `BANK_DROP_BEHIND_PROXY=1`),
+`MCP_HTTP_ALLOWED_ORIGINS`.
 
 ## Store layout
 

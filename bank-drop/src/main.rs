@@ -6,6 +6,7 @@
 //! bank-drop serve   --store DIR [--papra-dir DIR] [--keep-pdfs] [--http ADDR]
 //! bank-drop ingest  --store DIR [--papra-dir DIR] [--institution NAME] FILE...
 //! bank-drop rebuild --store DIR [--papra-dir DIR]
+//! bank-drop health  [--http ADDR]
 //! ```
 
 mod csvparse;
@@ -30,11 +31,14 @@ const USAGE: &str = "usage:
   bank-drop serve   --store DIR [--papra-dir DIR] [--keep-pdfs] [--http ADDR]
   bank-drop ingest  --store DIR [--papra-dir DIR] [--keep-pdfs] [--institution NAME] FILE...
   bank-drop rebuild --store DIR [--papra-dir DIR] [--keep-pdfs]
+  bank-drop health  [--http ADDR]     (exit 0 if the server answers /health; for container health checks)
 
 Options can also come from the environment:
   BANK_DROP_STORE, PAPRA_INGESTION_DIR, BANK_DROP_KEEP_PDFS=1, BANK_DROP_HTTP,
   BANK_DROP_MAX_UPLOAD_MB (default 25), UPLOAD_TOKEN, MCP_TOKEN,
-  MCP_HTTP_ALLOWED_ORIGINS (comma-separated, or * behind Cloudflare Access)";
+  MCP_HTTP_ALLOWED_ORIGINS (comma-separated, or * behind Cloudflare Access),
+  BANK_DROP_BEHIND_PROXY=1 (allow a non-loopback bind without tokens, e.g. 0.0.0.0 inside a
+  container whose port is published only on the host's loopback or to cloudflared)";
 
 fn die(msg: &str, code: i32) -> ! {
     eprintln!("{msg}");
@@ -75,6 +79,9 @@ fn main() {
             _ if a.starts_with('-') => die(&format!("unknown option {a}\n{USAGE}"), 2),
             _ => files.push(PathBuf::from(a)),
         }
+    }
+    if cmd == "health" {
+        health(&addr);
     }
     let Some(store) = store else {
         die(&format!("--store is required\n{USAGE}"), 2)
@@ -129,10 +136,17 @@ fn serve(cfg: Config, addr: &str) {
     });
     let upload_token = env("UPLOAD_TOKEN");
     let mcp_token = env("MCP_TOKEN");
+    let behind_proxy = env("BANK_DROP_BEHIND_PROXY").is_some_and(|v| v == "1" || v == "true");
     if !addr.ip().is_loopback() && (upload_token.is_none() || mcp_token.is_none()) {
-        die(
-            "refusing to listen on a non-loopback address without UPLOAD_TOKEN and MCP_TOKEN set",
-            2,
+        if !behind_proxy {
+            die(
+                "refusing to listen on a non-loopback address without UPLOAD_TOKEN and MCP_TOKEN set \
+                 (set BANK_DROP_BEHIND_PROXY=1 if only a proxy such as cloudflared can reach this port)",
+                2,
+            );
+        }
+        eprintln!(
+            "bank-drop: listening on {addr} without tokens; only a trusted proxy must reach this port"
         );
     }
     let max_mb: u64 = env("BANK_DROP_MAX_UPLOAD_MB")
@@ -170,6 +184,37 @@ fn serve(cfg: Config, addr: &str) {
     };
     if let Err(e) = http::serve(app, hcfg) {
         die(&format!("bank-drop: {e}"), 1);
+    }
+}
+
+/// Asks a running server for /health and exits 0 if it answers 200.
+fn health(addr: &str) -> ! {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let mut addr: SocketAddr = addr
+        .parse()
+        .unwrap_or_else(|_| die(&format!("bad address {addr:?}"), 2));
+    // A server bound to all interfaces is reached on loopback.
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            [127, 0, 0, 1].into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let ok = (|| -> std::io::Result<bool> {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(s, "GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf)?;
+        Ok(buf.starts_with(b"HTTP/1.0 200") || buf.starts_with(b"HTTP/1.1 200"))
+    })();
+    match ok {
+        Ok(true) => std::process::exit(0),
+        Ok(false) => die("unhealthy: /health did not answer 200", 1),
+        Err(e) => die(&format!("unhealthy: {e}"), 1),
     }
 }
 

@@ -1,0 +1,54 @@
+# docker compose -f bank-drop/compose.yaml up -d --build
+#
+# Before the first start:
+# - Create the host folders and give them to uid 10001 (or change `user:` below):
+#     sudo mkdir -p /srv/bank-drop && sudo chown 10001:10001 /srv/bank-drop
+# - Point the Papra volume at the folder Papra's own container uses as
+#   INGESTION_FOLDER_ROOT_PATH, and set PAPRA_INGESTION_DIR to your organization's
+#   subfolder in it. bank-drop must be able to write there and Papra to read and delete.
+# - In Papra, add **/*.partial to INGESTION_FOLDER_IGNORED_PATTERNS (with its defaults).
+# - Put the store on your encrypted volume; the service holds no encryption keys.
+
+name: bank-drop
+
+services:
+  bank-drop:
+    build:
+      context: ..
+      dockerfile: bank-drop/Dockerfile
+    image: bank-drop:latest
+    restart: unless-stopped
+    user: "10001:10001"
+    environment:
+      BANK_DROP_STORE: /data
+      PAPRA_INGESTION_DIR: /papra-ingestion/${PAPRA_ORG_ID:?set PAPRA_ORG_ID to your Papra organization id}
+      BANK_DROP_HTTP: 0.0.0.0:1214
+      # Only the host's loopback (where cloudflared runs) can reach the published port,
+      # and Cloudflare Access does the authentication.
+      BANK_DROP_BEHIND_PROXY: "1"
+      MCP_HTTP_ALLOWED_ORIGINS: "*"
+      # BANK_DROP_KEEP_PDFS: "1"        # also keep PDFs in the store
+      # BANK_DROP_MAX_UPLOAD_MB: "25"
+      # UPLOAD_TOKEN / MCP_TOKEN: optional bearer tokens as a second check
+    volumes:
+      - ${BANK_DROP_DATA:-/srv/bank-drop}:/data
+      - ${PAPRA_INGESTION_ROOT:-/srv/papra/ingestion}:/papra-ingestion
+    ports:
+      # Loopback only: cloudflared on the host forwards to http://127.0.0.1:1214.
+      - "127.0.0.1:1214:1214"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # If cloudflared runs in Docker instead of on the host, drop `ports:` above, put both
+  # services on one network, and point the tunnel's ingress at http://bank-drop:1214.
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   command: tunnel --no-autoupdate run
+  #   environment:
+  #     TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+  #   restart: unless-stopped
