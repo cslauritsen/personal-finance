@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.example.bank-drop</string>
+  <!-- An external drive can mount after login, so wait for the binary and folders. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>until [ -x "$BANK_DROP_BIN" ] &amp;&amp; [ -d "$BANK_DROP_STORE" ] &amp;&amp; [ -d "$PAPRA_INGESTION_DIR" ]; do sleep 5; done; exec "$BANK_DROP_BIN" serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BANK_DROP_BIN</key><string>/Users/YOU/.cargo/bin/bank-drop</string>
+    <key>BANK_DROP_STORE</key><string>/Volumes/DRIVE/bank-drop</string>
+    <key>PAPRA_INGESTION_DIR</key><string>/Volumes/DRIVE/papra/ingestion/ORG_ID</string>
+    <key>BANK_DROP_HTTP</key><string>127.0.0.1:1214</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/bank-drop.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/bank-drop.log</string>
+</dict>
+</plist>
