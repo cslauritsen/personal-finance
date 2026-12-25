@@ -29,6 +29,28 @@ container without bearer tokens. `BANK_DROP_DATA` and `PAPRA_INGESTION_ROOT` ove
 host paths (default `/srv/bank-drop` and `/srv/papra/ingestion`). The container health
 check runs `bank-drop health`.
 
+## macOS (launchd)
+
+`examples/com.example.bank-drop.plist` is a LaunchAgent that starts the server at login,
+waits for the drive holding the store to mount, and restarts the server if it exits.
+Install the binary from the repository root, copy the plist, and edit its label and paths
+(launchd does not expand `~`):
+
+```
+cargo install --path bank-drop --locked
+cp bank-drop/examples/com.example.bank-drop.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.bank-drop.plist
+bank-drop health && echo ok
+```
+
+If the binary or store is on an external drive, macOS asks to let `bank-drop` access files
+on a removable volume, and the server hangs until you click Allow. It may ask again after a
+rebuild, because the binary is only ad-hoc signed. To restart after reinstalling:
+
+```
+launchctl kickstart -k gui/$(id -u)/com.example.bank-drop
+```
+
 ## Commands
 
 | Command | What it does |
