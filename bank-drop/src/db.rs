@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS coverage (
     start TEXT NOT NULL,
     end TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS balances (     -- as the bank reported them, one per file
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    as_of TEXT NOT NULL,
+    ledger_cents INTEGER NOT NULL,
+    available_cents INTEGER,
+    PRIMARY KEY (account_id, file_id)
+);
 CREATE TABLE IF NOT EXISTS txns (
     id INTEGER PRIMARY KEY,
     tid TEXT NOT NULL UNIQUE,
@@ -99,6 +107,32 @@ pub struct ImportStats {
 pub struct Decisions {
     #[serde(default)]
     pub decision: Vec<Decision>,
+    /// Standing rules for payments that really do happen twice on one day.
+    #[serde(default)]
+    pub always_keep: Vec<KeepRule>,
+}
+
+/// Settles matching `same_file` pairs as `keep_both`. It never touches `id_changed` or
+/// `cross_format` pairs, which are how a real duplicate from another download shows up.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct KeepRule {
+    /// Case-insensitive text found in the payee or memo of both rows.
+    pub contains: String,
+    /// Exact amount such as "125.00", sign ignored. Leave out to match any amount.
+    #[serde(default)]
+    pub amount: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl KeepRule {
+    fn amount_cents(&self) -> Result<Option<i64>, String> {
+        self.amount
+            .as_deref()
+            .map(|a| model::parse_amount_cents(a).map(i64::abs))
+            .transpose()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -129,6 +163,16 @@ impl Decisions {
                     x.verdict
                 ));
             }
+        }
+        for r in &d.always_keep {
+            if r.contains.trim().is_empty() {
+                return Err(format!(
+                    "{}: always_keep needs some text in contains",
+                    path.display()
+                ));
+            }
+            r.amount_cents()
+                .map_err(|e| format!("{}: always_keep: {e}", path.display()))?;
         }
         Ok(d)
     }
@@ -278,6 +322,21 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Pairs still waiting on a decision that involve a row from this file.
+    pub fn waiting_pairs(&self, file_id: i64) -> Result<usize, String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM dup_candidates d
+                 JOIN txns ta ON ta.id = d.a
+                 JOIN txns tb ON tb.id = d.b
+                 WHERE d.verdict IS NULL AND (ta.file_id = ?1 OR tb.file_id = ?1)",
+                [file_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+            .map_err(|e| e.to_string())
+    }
+
     /// Imports a parsed file already recorded as `file_id`. Runs in one transaction.
     pub fn import(
         &mut self,
@@ -342,6 +401,8 @@ impl Db {
                 "UPDATE txns SET dup_of = NULL; UPDATE dup_candidates SET verdict = NULL;",
             )
             .map_err(|e| e.to_string())?;
+            // Rules first, so a decision about one pair overrides them.
+            apply_keep_rules(&tx, &decisions.always_keep)?;
             for d in &decisions.decision {
                 let ida = lookup_public(&tx, &d.a)?;
                 let idb = lookup_public(&tx, &d.b)?;
@@ -403,6 +464,49 @@ impl Db {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(warnings)
     }
+}
+
+fn apply_keep_rules(conn: &Connection, rules: &[KeepRule]) -> Result<(), String> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let rules = rules
+        .iter()
+        .map(|r| Ok((r.contains.trim().to_uppercase(), r.amount_cents()?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let pairs: Vec<(i64, i64, i64, String, String)> = {
+        let mut st = conn
+            .prepare(
+                "SELECT d.a, d.b, ta.amount_cents,
+                        ta.payee || char(10) || COALESCE(ta.memo, ''),
+                        tb.payee || char(10) || COALESCE(tb.memo, '')
+                 FROM dup_candidates d
+                 JOIN txns ta ON ta.id = d.a
+                 JOIN txns tb ON tb.id = d.b
+                 WHERE d.reason = 'same_file'",
+            )
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?
+    };
+    for (a, b, cents, ta, tb) in pairs {
+        let (ta, tb) = (ta.to_uppercase(), tb.to_uppercase());
+        let hit = rules.iter().any(|(text, amount)| {
+            ta.contains(text) && tb.contains(text) && amount.is_none_or(|x| x == cents.abs())
+        });
+        if hit {
+            conn.execute(
+                "UPDATE dup_candidates SET verdict = 'keep_both' WHERE a = ?1 AND b = ?2",
+                [a, b],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn lookup_public(conn: &Connection, public: &str) -> Result<Option<i64>, String> {
@@ -531,6 +635,22 @@ impl DbRef<'_> {
             } else {
                 had += 1;
             }
+        }
+        if let Some(b) = &acct.balance {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO balances
+                     (account_id, file_id, as_of, ledger_cents, available_cents)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        account_id,
+                        file_id,
+                        b.as_of,
+                        b.ledger_cents,
+                        b.available_cents
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
         }
         let first = acct.transactions.iter().map(|t| t.date.as_str()).min();
         let last = acct.transactions.iter().map(|t| t.date.as_str()).max();
@@ -682,6 +802,7 @@ mod tests {
                 },
                 start: None,
                 end: None,
+                balance: None,
                 transactions: txns,
             }],
         }
@@ -764,6 +885,98 @@ mod tests {
         assert_eq!(s1.flagged, 1);
         assert_eq!((s2.new, s2.already_had), (0, 2));
         assert_eq!(candidates(&db), vec!["same_file"]);
+    }
+
+    #[test]
+    fn keep_rule_settles_real_pairs_only() {
+        let mut db = Db::open_in_memory();
+        let row = |id: &str, date: &str, cents: i64, line: u32| {
+            let mut t = txn(Some(id), date, cents, "Plan Contribution", line);
+            t.memo = Some(format!("PLANCO TYPE DEBIT Trace {line}"));
+            t
+        };
+        let ofx = |rows| file(Format::Ofx, "000123456789", "checking", rows);
+        add(
+            &mut db,
+            "f1",
+            &ofx(vec![
+                row("A1", "2026-12-07", -12500, 1),
+                row("A2", "2026-12-07", -12500, 2),
+                row("B1", "2026-12-10", -9900, 3),
+                row("B2", "2026-12-10", -9900, 4),
+            ]),
+        );
+        // The same payment again under a new bank id: a real duplicate.
+        add(
+            &mut db,
+            "f2",
+            &ofx(vec![row("Z9", "2026-12-07", -12500, 1)]),
+        );
+
+        let rules: Decisions = toml::from_str(
+            "[[always_keep]]\ncontains = \"planco\"\namount = \"125.00\"\nnote = \"two plans\"\n",
+        )
+        .unwrap();
+        let waiting = |db: &Db| -> Vec<(String, i64)> {
+            let mut st = db
+                .conn
+                .prepare(
+                    "SELECT d.reason, t.amount_cents FROM dup_candidates d JOIN txns t ON t.id = d.a
+                     WHERE d.verdict IS NULL ORDER BY d.reason, t.amount_cents",
+                )
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(waiting(&db).len(), 4);
+        db.refresh(&Profiles::default(), &rules).unwrap();
+        // Only the same-day $125 pair is settled; the other amount and the new id still wait.
+        assert_eq!(
+            waiting(&db),
+            vec![
+                ("id_changed".to_string(), -12500),
+                ("id_changed".to_string(), -12500),
+                ("same_file".to_string(), -9900),
+            ]
+        );
+        let hidden: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM txns WHERE dup_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden, 0);
+
+        // A decision about one pair beats the rule.
+        let ids: Vec<String> = db
+            .conn
+            .prepare("SELECT tid FROM txns WHERE fitid IN ('A1', 'A2') ORDER BY fitid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let mut both = rules;
+        both.decision.push(Decision {
+            a: public_tid(&ids[0]),
+            b: public_tid(&ids[1]),
+            verdict: "same".into(),
+            note: None,
+        });
+        db.refresh(&Profiles::default(), &both).unwrap();
+        let hidden: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM txns WHERE dup_of IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden, 1);
     }
 
     #[test]
@@ -890,6 +1103,7 @@ mod tests {
                 verdict: "same".into(),
                 note: None,
             }],
+            always_keep: Vec::new(),
         };
         let warnings = db.refresh(&Profiles::default(), &decisions).unwrap();
         assert!(warnings.is_empty());

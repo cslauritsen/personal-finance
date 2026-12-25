@@ -37,7 +37,20 @@ pub struct ParsedAccount {
     /// transaction dates.
     pub start: Option<String>,
     pub end: Option<String>,
+    /// The balance the bank put in the file (OFX `LEDGERBAL`), if any.
+    pub balance: Option<ParsedBalance>,
     pub transactions: Vec<ParsedTxn>,
+}
+
+/// A balance as the bank reported it, never worked out from the transactions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedBalance {
+    /// `YYYY-MM-DD`
+    pub as_of: String,
+    /// Whole cents, with the bank's own sign.
+    pub ledger_cents: i64,
+    /// OFX `AVAILBAL`: available funds, or available credit on a card.
+    pub available_cents: Option<i64>,
 }
 
 /// Identifies an account. `acct_id` is the full account number: it is stored only as part

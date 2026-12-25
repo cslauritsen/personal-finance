@@ -365,8 +365,10 @@ impl App {
         let file_id = self
             .db
             .add_file(sha, name, Some(&rel), kind, "parsed", None, at)?;
-        let stats = self.db.import(file_id, &parsed, &self.profiles)?;
+        let mut stats = self.db.import(file_id, &parsed, &self.profiles)?;
         self.reload(true)?;
+        // Leave out pairs that decisions.toml already settles.
+        stats.flagged = self.db.waiting_pairs(file_id)?;
         Ok(summary(name, &stats))
     }
 

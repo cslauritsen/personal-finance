@@ -23,8 +23,17 @@ pub fn definitions() -> Value {
     json!([
         {
             "name": "list_accounts",
-            "description": "Accounts seen in uploaded exports: bank, type, last 4 digits, first and last date covered, last file received, and transaction count. Full account numbers are never shown.",
+            "description": "Accounts seen in uploaded exports: bank, type, last 4 digits, first and last date covered, last file received, transaction count, and the latest balance the bank reported with its date (null if its files carry none). Balances keep the bank's sign: on cards and loans, negative usually means money owed. Full account numbers are never shown.",
             "inputSchema": { "type": "object", "properties": {} },
+            "annotations": ro
+        },
+        {
+            "name": "balance_history",
+            "description": "Balances the banks reported in uploaded files, newest first: one per account per file. These are snapshots, not worked out from transactions.",
+            "inputSchema": { "type": "object", "properties": {
+                "account": { "type": "string", "description": "Last 4 digits, or part of the bank name" },
+                "limit": { "type": "integer", "description": "Default 100, max 1000" }
+            } },
             "annotations": ro
         },
         {
@@ -95,6 +104,7 @@ pub fn call(app: &App, name: &str, args: &Value) -> Result<Value, String> {
     let c = &app.db.conn;
     match name {
         "list_accounts" => list_accounts(c),
+        "balance_history" => balance_history(c, args),
         "coverage" => coverage(c, args),
         "list_transactions" => list_transactions(c, args),
         "summarize" => summarize(c, args),
@@ -225,8 +235,13 @@ fn list_accounts(c: &Connection) -> Result<Value, String> {
                     (SELECT MIN(start) FROM coverage WHERE account_id = a.id),
                     (SELECT MAX(end) FROM coverage WHERE account_id = a.id),
                     (SELECT MAX(f.received_at) FROM coverage v JOIN files f ON f.id = v.file_id WHERE v.account_id = a.id),
-                    (SELECT COUNT(*) FROM txns WHERE account_id = a.id AND dup_of IS NULL)
-             FROM accounts a ORDER BY a.institution, a.last4",
+                    (SELECT COUNT(*) FROM txns WHERE account_id = a.id AND dup_of IS NULL),
+                    b.ledger_cents, b.available_cents, b.as_of
+             FROM accounts a
+             LEFT JOIN balances b ON b.account_id = a.id AND b.file_id =
+                    (SELECT file_id FROM balances WHERE account_id = a.id
+                     ORDER BY as_of DESC, file_id DESC LIMIT 1)
+             ORDER BY a.institution, a.last4",
         )
         .map_err(|e| e.to_string())?;
     let rows = st
@@ -241,12 +256,52 @@ fn list_accounts(c: &Connection) -> Result<Value, String> {
                 "last_day": r.get::<_, Option<String>>(5)?,
                 "last_file_received": r.get::<_, Option<String>>(6)?,
                 "transactions": r.get::<_, i64>(7)?,
+                "balance": r.get::<_, Option<i64>>(8)?.map(db::format_cents),
+                "available": r.get::<_, Option<i64>>(9)?.map(db::format_cents),
+                "balance_as_of": r.get::<_, Option<String>>(10)?,
             }))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     Ok(json!({ "accounts": rows }))
+}
+
+fn balance_history(c: &Connection, args: &Value) -> Result<Value, String> {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(100)
+        .clamp(1, 1000);
+    let account = s(args, "account").unwrap_or("").to_lowercase();
+    let mut st = c
+        .prepare(
+            "SELECT a.institution, a.acct_type, a.last4, b.as_of, b.ledger_cents,
+                    b.available_cents, f.name
+             FROM balances b
+             JOIN accounts a ON a.id = b.account_id
+             JOIN files f ON f.id = b.file_id
+             WHERE ?1 = '' OR instr(lower(a.last4), ?1) > 0 OR instr(lower(a.institution), ?1) > 0
+             ORDER BY b.as_of DESC, b.file_id DESC, a.last4 LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map(rusqlite::params![account, limit], |r| {
+            let inst: String = r.get(0)?;
+            let ty: String = r.get(1)?;
+            let last4: String = r.get(2)?;
+            Ok(json!({
+                "account": label(&inst, &ty, &last4),
+                "as_of": r.get::<_, String>(3)?,
+                "balance": db::format_cents(r.get(4)?),
+                "available": r.get::<_, Option<i64>>(5)?.map(db::format_cents),
+                "source": r.get::<_, String>(6)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "balances": rows }))
 }
 
 fn coverage(c: &Connection, args: &Value) -> Result<Value, String> {

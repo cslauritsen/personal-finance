@@ -6,7 +6,7 @@
 //! read from that tree. Only bank (`STMTRS`) and credit card (`CCSTMTRS`) statements are
 //! used; investment statements are ignored.
 
-use crate::model::{self, AccountKey, Format, ParsedAccount, ParsedFile, ParsedTxn};
+use crate::model::{self, AccountKey, Format, ParsedAccount, ParsedBalance, ParsedFile, ParsedTxn};
 
 /// Cheap sniff: does this look like an OFX-family file? Looks for `OFXHEADER` or `<OFX>`
 /// (any case) in the first 4 KB.
@@ -85,6 +85,8 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFile, String> {
             }
         }
 
+        let balance = parse_balance(stmt, end.as_deref());
+
         accounts.push(ParsedAccount {
             key: AccountKey {
                 institution,
@@ -94,6 +96,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFile, String> {
             },
             start,
             end,
+            balance,
             transactions,
         });
     }
@@ -101,6 +104,26 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedFile, String> {
     Ok(ParsedFile {
         format: Format::Ofx,
         accounts,
+    })
+}
+
+/// `LEDGERBAL`, plus `AVAILBAL` when present. A missing or unreadable balance is `None`,
+/// so it never stops the transactions from being imported.
+fn parse_balance(stmt: &Node, end: Option<&str>) -> Option<ParsedBalance> {
+    let amount = |name: &str| {
+        stmt.child(name)
+            .and_then(|b| b.text_of("BALAMT"))
+            .and_then(|a| parse_ofx_amount(&a).ok())
+    };
+    let as_of = stmt
+        .child("LEDGERBAL")
+        .and_then(|b| b.text_of("DTASOF"))
+        .and_then(|d| ofx_date(&d).ok())
+        .or_else(|| end.map(String::from))?;
+    Some(ParsedBalance {
+        as_of,
+        ledger_cents: amount("LEDGERBAL")?,
+        available_cents: amount("AVAILBAL"),
     })
 }
 
@@ -553,6 +576,14 @@ NEWFILEUID:NONE\r
         assert_eq!(a.key.acct_id, "000123456789");
         assert_eq!(a.start.as_deref(), Some("2026-11-01"));
         assert_eq!(a.end.as_deref(), Some("2026-11-30"));
+        assert_eq!(
+            a.balance,
+            Some(ParsedBalance {
+                as_of: "2026-11-30".into(),
+                ledger_cents: 100_000,
+                available_cents: None,
+            })
+        );
         assert_eq!(a.transactions.len(), 2);
         let t = &a.transactions[0];
         assert_eq!(t.fitid.as_deref(), Some("2026111401"));
@@ -572,6 +603,27 @@ NEWFILEUID:NONE\r
         assert_eq!(t2.payee, "PAYROLL");
         assert_eq!(t2.memo, None, "memo identical to payee is dropped");
         assert_eq!(t2.line, expected_line + 8);
+    }
+
+    #[test]
+    fn unreadable_balance_does_not_stop_the_import() {
+        let bad = SGML_CHECKING.replace("<BALAMT>1000.00", "<BALAMT>n/a");
+        let f = parse(bad.as_bytes()).unwrap();
+        assert_eq!(f.accounts[0].balance, None);
+        assert_eq!(f.accounts[0].transactions.len(), 2);
+    }
+
+    #[test]
+    fn available_balance_and_missing_date() {
+        let s = SGML_CHECKING.replace(
+            "<LEDGERBAL><BALAMT>1000.00<DTASOF>20261130</LEDGERBAL>",
+            "<LEDGERBAL><BALAMT>-250.10</LEDGERBAL><AVAILBAL><BALAMT>900.00<DTASOF>20261130</AVAILBAL>",
+        );
+        let b = parse(s.as_bytes()).unwrap().accounts[0].balance.clone();
+        let b = b.unwrap();
+        // No DTASOF: falls back to the statement's last day.
+        assert_eq!(b.as_of, "2026-11-30");
+        assert_eq!((b.ledger_cents, b.available_cents), (-25_010, Some(90_000)));
     }
 
     #[test]
