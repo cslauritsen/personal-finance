@@ -78,12 +78,22 @@ Nothing is hidden until you decide. `list_possible_duplicates` gives each pair's
 `[[decision]]` to `decisions.toml` with `verdict = "same"` (b leaves the totals) or
 `"keep_both"`. Decisions are keyed on content-derived ids, so they survive `rebuild`.
 
+For a payment that really does happen twice on one day, add an `[[always_keep]]` rule with
+`contains` (payee or memo) and optionally `amount`. It settles `same_file` pairs only.
+
+## Balances
+
+Each OFX, QFX or QBO file's `LEDGERBAL` is stored with its date. `list_accounts` shows the
+latest one and `balance_history` shows them all. They are what the bank reported, not a sum
+of transactions. CSV files have none. After upgrading, run `rebuild` once to pick up the
+balances in files you already uploaded.
+
 Transfers between your own accounts (equal and opposite amounts, different accounts, within
 3 days) are marked and kept out of income and spending.
 
 ## MCP tools
 
-`list_accounts`, `coverage` (days covered and missing per account for a month),
+`list_accounts`, `balance_history`, `coverage` (days covered and missing per account for a month),
 `list_transactions`, `summarize`, `compare_months`, `list_files`,
 `list_possible_duplicates`. Prompts: `monthly_review`, `subscription_check`.
 

@@ -209,6 +209,7 @@ pub fn parse(bytes: &[u8], profile: &CsvProfile) -> Result<ParsedFile, String> {
             },
             start: None,
             end: None,
+            balance: None,
             transactions,
         }],
     })

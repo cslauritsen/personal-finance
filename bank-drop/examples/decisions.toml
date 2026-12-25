@@ -7,3 +7,11 @@ a = "t_2b2d389f786ce47b"
 b = "t_3c17c7c8ada64074"
 verdict = "same"
 note = "pending then posted"
+
+# A payment that really does happen twice on the same day: settles every such pair, past
+# and future, as keep_both. Only covers two rows in the same file with the same date and
+# payee; copies that arrive from another download are still flagged.
+[[always_keep]]
+contains = "EXAMPLE 529 PLAN"      # payee or memo, case-insensitive
+amount = "125.00"                  # optional, sign ignored
+note = "one contribution per child"
