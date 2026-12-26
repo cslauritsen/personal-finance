@@ -79,7 +79,7 @@ rejected/                                           other types, files that fail
 pdf/                                                PDFs, only with BANK_DROP_KEEP_PDFS or no Papra folder
 pdf-sent.log                                        one line per PDF handed to Papra
 bank.db                                             SQLite, rebuildable from the files above
-profiles.toml                                       CSV layouts, category rules and bank names (examples/)
+profiles.toml                                       CSV layouts, category rules, bank names and labels (examples/)
 decisions.toml                                      your answers on possible duplicates (examples/)
 ```
 
@@ -95,6 +95,20 @@ Some banks' files give a number instead of a name. To show another name, add thi
 match = "12345"
 name = "Example Credit Union"
 ```
+
+Some sellers bill everything under one name. To tell those charges apart, name them by
+payee and exact amount:
+
+```
+[[label]]
+contains = "APP STORE"
+amount = ["9.99", "10.99"]     # one amount, or a list when the price changes
+name = "Cloud storage"
+category = "Subscriptions"     # optional, wins over [[category]]
+```
+
+The first matching rule wins. A new price shows up unlabelled until you add it. Another
+purchase from the same seller for the same amount gets the same name.
 
 ## Duplicates
 
