@@ -79,7 +79,7 @@ rejected/                                           other types, files that fail
 pdf/                                                PDFs, only with BANK_DROP_KEEP_PDFS or no Papra folder
 pdf-sent.log                                        one line per PDF handed to Papra
 bank.db                                             SQLite, rebuildable from the files above
-profiles.toml                                       CSV layouts, category rules, bank names and labels (examples/)
+profiles.toml                                       CSV layouts, category rules, bank and account names, and labels (examples/)
 decisions.toml                                      your answers on possible duplicates (examples/)
 ```
 
@@ -95,6 +95,17 @@ Some banks' files give a number instead of a name. To show another name, add thi
 match = "12345"
 name = "Example Credit Union"
 ```
+
+To give one account a name of your own, match it by its last 4:
+
+```
+[[account]]
+match = "1234"
+name = "Household checking"
+# institution = "Example Credit Union"   # only if two accounts share the last 4
+```
+
+It then shows as `Household checking (1234)`. The type stays as the bank gives it.
 
 Some sellers bill everything under one name. To tell those charges apart, name them by
 payee and exact amount:

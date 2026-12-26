@@ -23,6 +23,11 @@
 //! match = "12345"                           # the whole name as the bank's files give it
 //! name = "Example Credit Union"             # what to show instead
 //!
+//! [[account]]
+//! match = "1234"                            # last 4, as the account is shown now
+//! institution = "Example Credit Union"      # optional, if two accounts share the last 4
+//! name = "Household checking"               # shown instead of type and bank
+//!
 //! [[label]]
 //! contains = "APP STORE"                    # case-insensitive, on the payee
 //! amount = ["9.99", "10.99"]                # exact, sign ignored; one or a list
@@ -44,7 +49,22 @@ pub struct Profiles {
     #[serde(default)]
     pub institution: Vec<InstitutionRule>,
     #[serde(default)]
+    pub account: Vec<AccountRule>,
+    #[serde(default)]
     pub label: Vec<LabelRule>,
+}
+
+/// Shows one account under a name of the owner's choosing.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRule {
+    /// Last 4 characters of the account number.
+    #[serde(rename = "match")]
+    pub last4: String,
+    /// The bank as shown (after `[[institution]]`), when the last 4 aren't enough.
+    #[serde(default)]
+    pub institution: Option<String>,
+    pub name: String,
 }
 
 /// Names a charge by payee and exact amount, for sellers who bill everything under one name.
@@ -160,6 +180,14 @@ impl Profiles {
                 ));
             }
         }
+        for r in &p.account {
+            if r.last4.trim().is_empty() || r.name.trim().is_empty() {
+                return Err(format!(
+                    "{}: account needs both match and name",
+                    path.display()
+                ));
+            }
+        }
         for r in &p.label {
             let bad = |why: String| Err(format!("{}: label {:?}: {why}", path.display(), r.name));
             if r.name.trim().is_empty() || r.contains.trim().is_empty() || r.amounts().is_empty() {
@@ -183,6 +211,20 @@ impl Profiles {
         self.institution
             .iter()
             .find(|r| r.from.trim().to_lowercase() == i)
+            .map(|r| r.name.trim())
+    }
+
+    /// The owner's name for an account, if a rule gives one. First match wins.
+    pub fn account_name(&self, institution: &str, last4: &str) -> Option<&str> {
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        self.account
+            .iter()
+            .find(|r| {
+                same(&r.last4, last4)
+                    && r.institution
+                        .as_deref()
+                        .is_none_or(|i| same(i, institution))
+            })
             .map(|r| r.name.trim())
     }
 
@@ -237,6 +279,26 @@ mod tests {
         assert_eq!(p.csv[0].date_format, "%m/%d/%Y");
         assert_eq!(p.category_for("KROGER #512"), "Groceries");
         assert_eq!(p.category_for("SHELL OIL"), "Uncategorized");
+    }
+
+    #[test]
+    fn account_names() {
+        let p: Profiles = toml::from_str(
+            r#"
+            [[account]]
+            match = "1111"
+            institution = "Bank A"
+            name = "Travel card"
+            [[account]]
+            match = "AAdf"
+            name = "Phone card"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(p.account_name("bank a", "1111"), Some("Travel card"));
+        assert_eq!(p.account_name("Bank B", "1111"), None);
+        assert_eq!(p.account_name("Any", "aadf"), Some("Phone card"));
+        assert_eq!(p.account_name("Any", "111"), None);
     }
 
     #[test]
