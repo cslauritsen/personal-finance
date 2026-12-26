@@ -50,7 +50,8 @@ pub fn definitions() -> Value {
             "inputSchema": { "type": "object", "properties": with(json!({
                 "account": { "type": "string", "description": "Last 4 digits, or part of the bank name" },
                 "category": { "type": "string" },
-                "text": { "type": "string", "description": "Case-insensitive match in payee or memo" },
+                "text": { "type": "string", "description": "Case-insensitive match in payee or memo. An amount such as 53.99 also finds that exact amount, in or out; -53.99 only out, +53.99 only in" },
+                "transfer_id": { "type": "string", "description": "Id of either side of a transfer between own accounts; returns both sides" },
                 "min_amount": { "type": "number" },
                 "max_amount": { "type": "number" },
                 "include_duplicates": { "type": "boolean" },
@@ -398,9 +399,26 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
     }
     if let Some(text) = s(args, "text") {
         let like = format!("%{}%", text.to_lowercase());
+        let mut clause = "(lower(t.payee) LIKE ? OR lower(coalesce(t.memo, '')) LIKE ?".to_string();
+        let mut vals: Vec<SqlValue> = vec![like.clone().into(), like.into()];
+        if let Ok(cents) = model::parse_amount_cents(text) {
+            // A sign means that direction only; a bare amount means both.
+            let signed = cents < 0 || text.trim_start().starts_with('+');
+            clause += if signed {
+                " OR t.amount_cents = ?"
+            } else {
+                " OR abs(t.amount_cents) = ?"
+            };
+            vals.push(cents.into());
+        }
+        f.add(&(clause + ")"), vals);
+    }
+    if let Some(id) = s(args, "transfer_id") {
+        let tid = id.strip_prefix("t_").unwrap_or(id).to_string();
         f.add(
-            "(lower(t.payee) LIKE ? OR lower(coalesce(t.memo, '')) LIKE ?)",
-            vec![like.clone().into(), like.into()],
+            "t.id IN (SELECT x.id FROM txns k JOIN transfer_pairs p ON p.txn_id = k.id
+                      JOIN txns x ON x.id IN (p.txn_id, p.other_id) WHERE k.tid = ?)",
+            vec![tid.into()],
         );
     }
     if let Some(v) = cents_arg(args, "min_amount") {
@@ -428,8 +446,11 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
     let sql = format!(
         "SELECT t.tid, t.date, t.amount_cents, t.payee, t.memo, t.category, t.transfer, t.dup_of IS NOT NULL,
                 a.institution, a.acct_type, a.last4, f.name, t.line,
-                EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL)
+                EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL),
+                oa.institution, oa.acct_type, oa.last4
          FROM txns t JOIN accounts a ON a.id = t.account_id JOIN files f ON f.id = t.file_id
+         LEFT JOIN transfer_pairs tp ON tp.txn_id = t.id
+         LEFT JOIN txns o ON o.id = tp.other_id LEFT JOIN accounts oa ON oa.id = o.account_id
          WHERE {} ORDER BY t.date DESC, t.id DESC LIMIT {limit} OFFSET {offset}",
         f.where_sql()
     );
@@ -450,6 +471,10 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
             }
             if r.get::<_, i64>(6)? == 1 {
                 v["transfer"] = json!(true);
+                if let Some(inst) = r.get::<_, Option<String>>(14)? {
+                    v["transfer_account"] =
+                        json!(label(&inst, &r.get::<_, String>(15)?, &r.get::<_, String>(16)?));
+                }
             }
             if r.get::<_, bool>(7)? {
                 v["duplicate"] = json!(true);
@@ -708,4 +733,55 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
         _ => return Err(format!("unknown prompt: {name}")),
     };
     Ok(json!({ "messages": [{ "role": "user", "content": { "type": "text", "text": text } }] }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_amounts_and_both_sides_of_a_transfer() {
+        let db = db::Db::open_in_memory();
+        db.conn
+            .execute_batch(
+                "INSERT INTO files (id, sha256, name, kind, status, received_at)
+                     VALUES (1, 'x', 'f.qfx', 'ofx', 'parsed', '2026-01-31T00:00:00Z');
+                 INSERT INTO accounts (id, akey, institution, acct_type, last4)
+                     VALUES (1, 'k1', 'CU', 'checking', '1111'), (2, 'k2', 'Bank', 'credit_card', '2222');
+                 INSERT INTO txns (id, tid, account_id, date, amount_cents, payee, norm_payee, file_id, line, format, transfer)
+                     VALUES (1, 'aa', 1, '2026-01-26', -5399, 'PAY CARD', '', 1, 1, 'ofx', 1),
+                            (2, 'bb', 2, '2026-01-26', 5399, 'PAYMENT', '', 1, 2, 'ofx', 1),
+                            (3, 'cc', 2, '2026-01-03', -5399, 'RING', '', 1, 3, 'ofx', 0),
+                            (4, 'dd', 2, '2026-01-02', -100, 'REF 53.99', '', 1, 4, 'ofx', 0);
+                 INSERT INTO transfer_pairs VALUES (1, 2), (2, 1);",
+            )
+            .unwrap();
+        let ids = |args: Value| -> Vec<String> {
+            list_transactions(&db.conn, &args).unwrap()["transactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids(json!({ "text": "53.99" })),
+            ["t_bb", "t_aa", "t_cc", "t_dd"]
+        );
+        assert_eq!(
+            ids(json!({ "text": "$53.99", "account": "2222" })),
+            ["t_bb", "t_cc"]
+        );
+        assert_eq!(ids(json!({ "text": "-53.99" })), ["t_aa", "t_cc"]);
+        assert_eq!(ids(json!({ "text": "+53.99" })), ["t_bb"]);
+        assert_eq!(ids(json!({ "text": "ring" })), ["t_cc"]);
+        assert_eq!(ids(json!({ "transfer_id": "t_aa" })), ["t_bb", "t_aa"]);
+        assert_eq!(ids(json!({ "transfer_id": "t_bb" })), ["t_bb", "t_aa"]);
+        assert!(ids(json!({ "transfer_id": "t_cc" })).is_empty());
+        let v = list_transactions(&db.conn, &json!({ "transfer_id": "t_aa" })).unwrap();
+        assert_eq!(
+            v["transactions"][1]["transfer_account"],
+            label("Bank", "credit_card", "2222")
+        );
+    }
 }

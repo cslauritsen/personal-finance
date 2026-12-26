@@ -1,0 +1,46 @@
+@import "tailwindcss" source(none);
+@source "./index.html";
+@source "./app.js";
+
+:root {
+  color-scheme: light;
+  --page: #f6f6f5;
+  --surface: #ffffff;
+  --ink: #191919;
+  --muted: #666666;
+  --line: #e4e4e2;
+  --in: #257de0;
+  --out: #f47230;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #101010;
+    --surface: #191919;
+    --ink: #efefef;
+    --muted: #9c9c9c;
+    --line: #303030;
+    --in: #338ced;
+    --out: #e76624;
+  }
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-in: var(--in);
+  --color-out: var(--out);
+}
+
+@layer components {
+  .card { @apply rounded-xl border border-line bg-surface p-4; }
+  .field, .btn { @apply rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink; }
+  .btn { @apply cursor-pointer hover:border-muted disabled:cursor-default disabled:opacity-40; }
+  .th { @apply px-3 py-2 text-left text-xs font-medium text-muted whitespace-nowrap; }
+  .td { @apply border-t border-line px-3 py-2 align-top; }
+  .num { @apply text-right tabular-nums whitespace-nowrap; }
+  .tag { @apply ml-2 rounded border border-line px-1.5 py-0.5 text-xs text-muted whitespace-nowrap; }
+}

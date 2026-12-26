@@ -18,6 +18,10 @@
 //! [[category]]
 //! name = "Groceries"
 //! contains = ["KROGER", "GIANT EAGLE", "MARCS"]   # case-insensitive, on the payee
+//!
+//! [[institution]]
+//! match = "12345"                           # the whole name as the bank's files give it
+//! name = "Example Credit Union"             # what to show instead
 //! ```
 
 use serde::Deserialize;
@@ -30,6 +34,17 @@ pub struct Profiles {
     pub csv: Vec<CsvProfile>,
     #[serde(default)]
     pub category: Vec<CategoryRule>,
+    #[serde(default)]
+    pub institution: Vec<InstitutionRule>,
+}
+
+/// Shows a bank under another name, for banks whose files only give a number.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InstitutionRule {
+    #[serde(rename = "match")]
+    pub from: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -92,7 +107,24 @@ impl Profiles {
                 ));
             }
         }
+        for r in &p.institution {
+            if r.from.trim().is_empty() || r.name.trim().is_empty() {
+                return Err(format!(
+                    "{}: institution needs both match and name",
+                    path.display()
+                ));
+            }
+        }
         Ok(p)
+    }
+
+    /// The name to show for a bank, if a rule renames it.
+    pub fn institution_name(&self, institution: &str) -> Option<&str> {
+        let i = institution.trim().to_lowercase();
+        self.institution
+            .iter()
+            .find(|r| r.from.trim().to_lowercase() == i)
+            .map(|r| r.name.trim())
     }
 
     /// First rule whose words appear in the payee, else `Uncategorized`.

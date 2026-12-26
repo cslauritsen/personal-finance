@@ -18,6 +18,7 @@ mod multipart;
 mod ofx;
 mod profiles;
 mod tools;
+mod ui;
 
 use intake::{App, Config};
 use serde_json::{Value, json};
@@ -37,6 +38,8 @@ Options can also come from the environment:
   BANK_DROP_STORE, PAPRA_INGESTION_DIR, BANK_DROP_KEEP_PDFS=1, BANK_DROP_HTTP,
   BANK_DROP_MAX_UPLOAD_MB (default 25), UPLOAD_TOKEN, MCP_TOKEN,
   MCP_HTTP_ALLOWED_ORIGINS (comma-separated, or * behind Cloudflare Access),
+  BANK_DROP_UI_HOSTS (comma-separated hostnames behind Cloudflare Access that may open the
+  web page; without it the page answers only on this computer),
   BANK_DROP_BEHIND_PROXY=1 (allow a non-loopback bind without tokens, e.g. 0.0.0.0 inside a
   container whose port is published only on the host's loopback or to cloudflared)";
 
@@ -155,12 +158,14 @@ fn serve(cfg: Config, addr: &str) {
                 .unwrap_or_else(|_| die("BANK_DROP_MAX_UPLOAD_MB must be a number", 2))
         })
         .unwrap_or(DEFAULT_MAX_UPLOAD_MB);
-    let allowed_origins = env("MCP_HTTP_ALLOWED_ORIGINS")
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let list = |k: &str| -> Vec<String> {
+        env(k)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
     let app = App::open(cfg).unwrap_or_else(|e| die(&format!("bank-drop: {e}"), 1));
     eprintln!(
         "bank-drop: store {}, PDFs to {}",
@@ -179,7 +184,9 @@ fn serve(cfg: Config, addr: &str) {
         addr,
         upload_token,
         mcp_token,
-        allowed_origins,
+        allowed_origins: list("MCP_HTTP_ALLOWED_ORIGINS"),
+        ui_hosts: list("BANK_DROP_UI_HOSTS"),
+        ui: addr.ip().is_loopback() || behind_proxy,
         max_upload: max_mb << 20,
     };
     if let Err(e) = http::serve(app, hcfg) {

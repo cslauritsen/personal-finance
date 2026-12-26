@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     acct_type TEXT NOT NULL,
     last4 TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS institution_names (  -- names from the files, for renamed accounts
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+    original TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS coverage (
     account_id INTEGER NOT NULL REFERENCES accounts(id),
     file_id INTEGER NOT NULL REFERENCES files(id),
@@ -85,6 +89,10 @@ CREATE TABLE IF NOT EXISTS dup_candidates (
     reason TEXT NOT NULL,        -- same_file, cross_format, id_changed
     verdict TEXT,                -- NULL (waiting), same, keep_both
     PRIMARY KEY (a, b)
+);
+CREATE TABLE IF NOT EXISTS transfer_pairs (  -- both ways round, so either side finds the other
+    txn_id INTEGER PRIMARY KEY REFERENCES txns(id),
+    other_id INTEGER NOT NULL REFERENCES txns(id)
 );
 "#;
 
@@ -396,6 +404,8 @@ impl Db {
                     .map_err(|e| e.to_string())?;
             }
 
+            apply_institution_names(&tx, profiles)?;
+
             // Duplicate decisions.
             tx.execute_batch(
                 "UPDATE txns SET dup_of = NULL; UPDATE dup_candidates SET verdict = NULL;",
@@ -438,7 +448,7 @@ impl Db {
 
             // Transfers between your own accounts: equal and opposite amounts, different
             // accounts, a few days apart. Greedy, closest dates first.
-            tx.execute("UPDATE txns SET transfer = 0", [])
+            tx.execute_batch("UPDATE txns SET transfer = 0; DELETE FROM transfer_pairs;")
                 .map_err(|e| e.to_string())?;
             let rows: Vec<(i64, i64, String, i64)> = {
                 let mut st = tx
@@ -456,9 +466,14 @@ impl Db {
             let mut up = tx
                 .prepare("UPDATE txns SET transfer = 1 WHERE id = ?1")
                 .map_err(|e| e.to_string())?;
+            let mut link = tx
+                .prepare("INSERT INTO transfer_pairs (txn_id, other_id) VALUES (?1, ?2)")
+                .map_err(|e| e.to_string())?;
             for (a, b) in pairs {
-                up.execute([a]).map_err(|e| e.to_string())?;
-                up.execute([b]).map_err(|e| e.to_string())?;
+                for (id, other) in [(a, b), (b, a)] {
+                    up.execute([id]).map_err(|e| e.to_string())?;
+                    link.execute([id, other]).map_err(|e| e.to_string())?;
+                }
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -558,6 +573,43 @@ fn pair_transfers(rows: &[(i64, i64, String, i64)]) -> Vec<(i64, i64)> {
         }
     }
     out
+}
+
+/// Shows banks under the names in profiles.toml. Puts the names from the files back first,
+/// so changing or removing a rule takes effect.
+fn apply_institution_names(conn: &Connection, profiles: &Profiles) -> Result<(), String> {
+    conn.execute_batch(
+        "UPDATE accounts SET institution =
+             (SELECT original FROM institution_names WHERE account_id = accounts.id)
+         WHERE id IN (SELECT account_id FROM institution_names);
+         DELETE FROM institution_names;",
+    )
+    .map_err(|e| e.to_string())?;
+    let rows: Vec<(i64, String)> = {
+        let mut st = conn
+            .prepare("SELECT id, institution FROM accounts")
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (id, original) in rows {
+        let Some(name) = profiles.institution_name(&original) else {
+            continue;
+        };
+        conn.execute(
+            "INSERT INTO institution_names (account_id, original) VALUES (?1, ?2)",
+            params![id, original],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE accounts SET institution = ?1 WHERE id = ?2",
+            params![name, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 struct DbRef<'a> {
@@ -1123,6 +1175,20 @@ mod tests {
             })
             .unwrap();
         assert_eq!(transfers, 2);
+        // Each side points at the other, and a second refresh doesn't pile up.
+        db.refresh(&Profiles::default(), &decisions).unwrap();
+        let linked: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM transfer_pairs p
+                 JOIN transfer_pairs q ON q.txn_id = p.other_id AND q.other_id = p.txn_id
+                 JOIN txns t ON t.id = p.txn_id JOIN txns o ON o.id = p.other_id
+                 WHERE t.amount_cents = -o.amount_cents AND t.account_id <> o.account_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 2);
         let verdict: String = db
             .conn
             .query_row("SELECT verdict FROM dup_candidates", [], |r| r.get(0))
