@@ -136,6 +136,9 @@ Open <http://localhost:1214/>. It reads `/api/...`, which returns what the MCP t
 and it loads nothing from other sites. Untick a category to leave it out of the totals;
 `Card payments` and `Account transfers` start unticked, and the choice is kept in that browser.
 
+The search box also takes an amount: `53.99` finds it in or out, `-53.99` only out, `+53.99`
+only in. A transfer names its other account; follow that link to see both sides together.
+
 The page has no login of its own, so it refuses every hostname except this computer's until
 you list yours in `BANK_DROP_UI_HOSTS`. Set that only after Cloudflare Access covers the
 hostname (see below). It is off when the port is open to the network with bearer tokens.

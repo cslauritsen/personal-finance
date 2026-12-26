@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS dup_candidates (
     verdict TEXT,                -- NULL (waiting), same, keep_both
     PRIMARY KEY (a, b)
 );
+CREATE TABLE IF NOT EXISTS transfer_pairs (  -- both ways round, so either side finds the other
+    txn_id INTEGER PRIMARY KEY REFERENCES txns(id),
+    other_id INTEGER NOT NULL REFERENCES txns(id)
+);
 "#;
 
 pub struct Db {
@@ -444,7 +448,7 @@ impl Db {
 
             // Transfers between your own accounts: equal and opposite amounts, different
             // accounts, a few days apart. Greedy, closest dates first.
-            tx.execute("UPDATE txns SET transfer = 0", [])
+            tx.execute_batch("UPDATE txns SET transfer = 0; DELETE FROM transfer_pairs;")
                 .map_err(|e| e.to_string())?;
             let rows: Vec<(i64, i64, String, i64)> = {
                 let mut st = tx
@@ -462,9 +466,14 @@ impl Db {
             let mut up = tx
                 .prepare("UPDATE txns SET transfer = 1 WHERE id = ?1")
                 .map_err(|e| e.to_string())?;
+            let mut link = tx
+                .prepare("INSERT INTO transfer_pairs (txn_id, other_id) VALUES (?1, ?2)")
+                .map_err(|e| e.to_string())?;
             for (a, b) in pairs {
-                up.execute([a]).map_err(|e| e.to_string())?;
-                up.execute([b]).map_err(|e| e.to_string())?;
+                for (id, other) in [(a, b), (b, a)] {
+                    up.execute([id]).map_err(|e| e.to_string())?;
+                    link.execute([id, other]).map_err(|e| e.to_string())?;
+                }
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -1166,6 +1175,20 @@ mod tests {
             })
             .unwrap();
         assert_eq!(transfers, 2);
+        // Each side points at the other, and a second refresh doesn't pile up.
+        db.refresh(&Profiles::default(), &decisions).unwrap();
+        let linked: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM transfer_pairs p
+                 JOIN transfer_pairs q ON q.txn_id = p.other_id AND q.other_id = p.txn_id
+                 JOIN txns t ON t.id = p.txn_id JOIN txns o ON o.id = p.other_id
+                 WHERE t.amount_cents = -o.amount_cents AND t.account_id <> o.account_id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 2);
         let verdict: String = db
             .conn
             .query_row("SELECT verdict FROM dup_candidates", [], |r| r.get(0))

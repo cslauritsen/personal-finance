@@ -257,13 +257,13 @@ function trend(data, month, out, go) {
 async function transactions(params) {
   const offset = Math.max(0, parseInt(params.offset, 10) || 0);
   const [acc, data, page] = await Promise.all([api("accounts"), api("monthly"), api("transactions", {
-    month: params.month, account: params.account, category: params.category, text: params.text,
+    month: params.month, account: params.account, category: params.category, text: params.text, transfer_id: params.transfer_id,
     include_transfers: params.transfers === "hide" ? "false" : "", limit: PAGE_SIZE + 1, offset,
   })]);
-  const go = (change) => { location.hash = link("transactions", { ...params, offset: "", ...change }); };
+  const go = (change) => { location.hash = link("transactions", { ...params, offset: "", transfer_id: "", ...change }); };
   const more = page.transactions.length > PAGE_SIZE;
   const rows = page.transactions.slice(0, PAGE_SIZE);
-  const search = h("input", { class: "field min-w-48 flex-1", type: "search", placeholder: "Search payee or memo", "aria-label": "Search payee or memo", value: params.text || "" });
+  const search = h("input", { class: "field min-w-48 flex-1", type: "search", placeholder: "Search payee, memo or amount", "aria-label": "Search payee, memo or amount", value: params.text || "" });
   const form = h("form", { class: "flex flex-wrap items-center gap-3", onsubmit: (e) => { e.preventDefault(); go({ text: search.value.trim() }); } },
     search,
     h("button", { class: "btn", type: "submit" }, "Search"),
@@ -278,13 +278,16 @@ async function transactions(params) {
     h("button", { class: "btn", type: "button", disabled: !more, onclick: () => go({ offset: offset + PAGE_SIZE }) }, "Older"),
     rows.length > 0 && h("span", { class: "text-muted" }, `${offset + 1} to ${offset + rows.length}${more ? "" : ", the last ones"}`));
   return [heading("Transactions"), form,
+    params.transfer_id && h("p", { class: "text-sm text-muted" }, "Both sides of one transfer."),
     rows.length === 0 ? empty("No transactions match.") : table([["Date"], ["Payee"], ["Category"], ["Account"], ["Amount", 1]], rows.map((t) => h("tr", { title: t.source },
       h("td", { class: "td whitespace-nowrap" }, t.date),
       h("td", { class: "td min-w-56" }, t.payee,
-        t.transfer && h("span", { class: "tag" }, "transfer"),
+        t.transfer && (t.transfer_account
+          ? h("a", { class: "tag hover:underline", title: "Show both sides", href: link("transactions", { transfer_id: t.id }) }, `transfer ${cents(t.amount) < 0 ? "to" : "from"} ${t.transfer_account}`)
+          : h("span", { class: "tag" }, "transfer")),
         t.possible_duplicate && h("a", { class: "tag hover:underline", href: link("duplicates") }, "possible duplicate"),
         t.memo && t.memo !== t.payee && h("span", { class: "block text-xs text-muted" }, t.memo)),
-      h("td", { class: "td whitespace-nowrap" }, h("a", { class: "hover:underline", href: link("transactions", { ...params, offset: "", category: t.category }) }, t.category)),
+      h("td", { class: "td whitespace-nowrap" }, h("a", { class: "hover:underline", href: link("transactions", { ...params, offset: "", transfer_id: "", category: t.category }) }, t.category)),
       h("td", { class: "td whitespace-nowrap" }, t.account),
       h("td", { class: "td num" }, signed(cents(t.amount)))))),
     pager];

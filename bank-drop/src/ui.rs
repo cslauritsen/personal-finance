@@ -128,7 +128,8 @@ fn parse_query(q: &str) -> Result<Value, String> {
             continue;
         }
         let val = match k {
-            "month" | "since" | "until" | "account" | "category" | "text" | "status" => json!(v),
+            "month" | "since" | "until" | "account" | "category" | "text" | "status"
+            | "transfer_id" => json!(v),
             "limit" | "offset" => {
                 json!(
                     v.parse::<i64>()
