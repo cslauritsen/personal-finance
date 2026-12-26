@@ -50,7 +50,7 @@ pub fn definitions() -> Value {
             "inputSchema": { "type": "object", "properties": with(json!({
                 "account": { "type": "string", "description": "Last 4 digits, or part of the bank name" },
                 "category": { "type": "string" },
-                "text": { "type": "string", "description": "Case-insensitive match in payee or memo. An amount such as 53.99 also finds that exact amount, in or out; -53.99 only out, +53.99 only in" },
+                "text": { "type": "string", "description": "Case-insensitive match in payee, label or memo. An amount such as 53.99 also finds that exact amount, in or out; -53.99 only out, +53.99 only in" },
                 "transfer_id": { "type": "string", "description": "Id of either side of a transfer between own accounts; returns both sides" },
                 "min_amount": { "type": "number" },
                 "max_amount": { "type": "number" },
@@ -399,8 +399,10 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
     }
     if let Some(text) = s(args, "text") {
         let like = format!("%{}%", text.to_lowercase());
-        let mut clause = "(lower(t.payee) LIKE ? OR lower(coalesce(t.memo, '')) LIKE ?".to_string();
-        let mut vals: Vec<SqlValue> = vec![like.clone().into(), like.into()];
+        let mut clause = "(lower(t.payee) LIKE ? OR lower(coalesce(t.memo, '')) LIKE ?
+             OR t.id IN (SELECT txn_id FROM txn_labels WHERE lower(label) LIKE ?)"
+            .to_string();
+        let mut vals: Vec<SqlValue> = vec![like.clone().into(), like.clone().into(), like.into()];
         if let Ok(cents) = model::parse_amount_cents(text) {
             // A sign means that direction only; a bare amount means both.
             let signed = cents < 0 || text.trim_start().starts_with('+');
@@ -447,7 +449,8 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
         "SELECT t.tid, t.date, t.amount_cents, t.payee, t.memo, t.category, t.transfer, t.dup_of IS NOT NULL,
                 a.institution, a.acct_type, a.last4, f.name, t.line,
                 EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL),
-                oa.institution, oa.acct_type, oa.last4
+                oa.institution, oa.acct_type, oa.last4,
+                (SELECT label FROM txn_labels WHERE txn_id = t.id)
          FROM txns t JOIN accounts a ON a.id = t.account_id JOIN files f ON f.id = t.file_id
          LEFT JOIN transfer_pairs tp ON tp.txn_id = t.id
          LEFT JOIN txns o ON o.id = tp.other_id LEFT JOIN accounts oa ON oa.id = o.account_id
@@ -468,6 +471,9 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
             });
             if let Some(m) = r.get::<_, Option<String>>(4)? {
                 v["memo"] = json!(m);
+            }
+            if let Some(l) = r.get::<_, Option<String>>(17)? {
+                v["label"] = json!(l);
             }
             if r.get::<_, i64>(6)? == 1 {
                 v["transfer"] = json!(true);
@@ -497,7 +503,7 @@ fn summarize(c: &Connection, args: &Value) -> Result<Value, String> {
     f.add("t.dup_of IS NULL", vec![]);
     let group = match s(args, "group_by").unwrap_or("category") {
         "category" => "t.category",
-        "payee" => "t.norm_payee",
+        "payee" => "coalesce((SELECT label FROM txn_labels WHERE txn_id = t.id), t.norm_payee)",
         "account" => "a.institution || ' ' || a.acct_type || ' ' || a.last4",
         other => {
             return Err(format!(
@@ -753,7 +759,8 @@ mod tests {
                             (2, 'bb', 2, '2026-01-26', 5399, 'PAYMENT', '', 1, 2, 'ofx', 1),
                             (3, 'cc', 2, '2026-01-03', -5399, 'RING', '', 1, 3, 'ofx', 0),
                             (4, 'dd', 2, '2026-01-02', -100, 'REF 53.99', '', 1, 4, 'ofx', 0);
-                 INSERT INTO transfer_pairs VALUES (1, 2), (2, 1);",
+                 INSERT INTO transfer_pairs VALUES (1, 2), (2, 1);
+                 INSERT INTO txn_labels VALUES (3, 'Doorbell plan');",
             )
             .unwrap();
         let ids = |args: Value| -> Vec<String> {
@@ -775,6 +782,14 @@ mod tests {
         assert_eq!(ids(json!({ "text": "-53.99" })), ["t_aa", "t_cc"]);
         assert_eq!(ids(json!({ "text": "+53.99" })), ["t_bb"]);
         assert_eq!(ids(json!({ "text": "ring" })), ["t_cc"]);
+        assert_eq!(ids(json!({ "text": "doorbell" })), ["t_cc"]);
+        let by_payee = summarize(
+            &db.conn,
+            &json!({ "group_by": "payee", "month": "2026-01" }),
+        )
+        .unwrap()
+        .to_string();
+        assert!(by_payee.contains("Doorbell plan"), "{by_payee}");
         assert_eq!(ids(json!({ "transfer_id": "t_aa" })), ["t_bb", "t_aa"]);
         assert_eq!(ids(json!({ "transfer_id": "t_bb" })), ["t_bb", "t_aa"]);
         assert!(ids(json!({ "transfer_id": "t_cc" })).is_empty());

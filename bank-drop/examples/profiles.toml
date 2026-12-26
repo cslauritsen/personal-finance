@@ -30,3 +30,10 @@ contains = ["SHELL", "SPEEDWAY", "SUNOCO"]
 [[institution]]
 match = "12345"
 name = "Example Credit Union"
+
+# Name a charge by payee and exact amount, when a seller bills everything under one name.
+[[label]]
+contains = "APP STORE"
+amount = ["9.99", "10.99"]         # one amount, or a list when the price changes
+name = "Cloud storage"
+category = "Subscriptions"         # optional, wins over [[category]]

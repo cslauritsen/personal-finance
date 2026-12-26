@@ -22,8 +22,15 @@
 //! [[institution]]
 //! match = "12345"                           # the whole name as the bank's files give it
 //! name = "Example Credit Union"             # what to show instead
+//!
+//! [[label]]
+//! contains = "APP STORE"                    # case-insensitive, on the payee
+//! amount = ["9.99", "10.99"]                # exact, sign ignored; one or a list
+//! name = "Cloud storage"                    # shown with the payee
+//! category = "Subscriptions"                # optional, wins over [[category]]
 //! ```
 
+use crate::model::parse_amount_cents;
 use serde::Deserialize;
 use std::path::Path;
 
@@ -36,6 +43,44 @@ pub struct Profiles {
     pub category: Vec<CategoryRule>,
     #[serde(default)]
     pub institution: Vec<InstitutionRule>,
+    #[serde(default)]
+    pub label: Vec<LabelRule>,
+}
+
+/// Names a charge by payee and exact amount, for sellers who bill everything under one name.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LabelRule {
+    pub contains: String,
+    pub amount: Amounts,
+    pub name: String,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// One amount, or several when the price has changed.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Amounts {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl LabelRule {
+    fn amounts(&self) -> &[String] {
+        match &self.amount {
+            Amounts::One(a) => std::slice::from_ref(a),
+            Amounts::Many(v) => v,
+        }
+    }
+
+    fn matches(&self, payee_upper: &str, cents: i64) -> bool {
+        payee_upper.contains(&self.contains.trim().to_uppercase())
+            && self
+                .amounts()
+                .iter()
+                .any(|a| parse_amount_cents(a).is_ok_and(|x| x.abs() == cents.abs()))
+    }
 }
 
 /// Shows a bank under another name, for banks whose files only give a number.
@@ -115,6 +160,20 @@ impl Profiles {
                 ));
             }
         }
+        for r in &p.label {
+            let bad = |why: String| Err(format!("{}: label {:?}: {why}", path.display(), r.name));
+            if r.name.trim().is_empty() || r.contains.trim().is_empty() || r.amounts().is_empty() {
+                return bad("needs contains, amount and name".into());
+            }
+            if r.category.as_ref().is_some_and(|c| c.trim().is_empty()) {
+                return bad("category is empty".into());
+            }
+            for a in r.amounts() {
+                if let Err(e) = parse_amount_cents(a) {
+                    return bad(e);
+                }
+            }
+        }
         Ok(p)
     }
 
@@ -125,6 +184,15 @@ impl Profiles {
             .iter()
             .find(|r| r.from.trim().to_lowercase() == i)
             .map(|r| r.name.trim())
+    }
+
+    /// First label rule that fits the payee and amount.
+    pub fn label_for(&self, payee: &str, cents: i64) -> Option<&LabelRule> {
+        if self.label.is_empty() {
+            return None;
+        }
+        let p = payee.to_uppercase();
+        self.label.iter().find(|r| r.matches(&p, cents))
     }
 
     /// First rule whose words appear in the payee, else `Uncategorized`.
@@ -169,5 +237,45 @@ mod tests {
         assert_eq!(p.csv[0].date_format, "%m/%d/%Y");
         assert_eq!(p.category_for("KROGER #512"), "Groceries");
         assert_eq!(p.category_for("SHELL OIL"), "Uncategorized");
+    }
+
+    #[test]
+    fn labels_need_payee_and_exact_amount() {
+        let p: Profiles = toml::from_str(
+            r#"
+            [[label]]
+            contains = "app store"
+            amount = ["9.99", "10.99"]
+            name = "Cloud storage"
+            category = "Subscriptions"
+            [[label]]
+            contains = "app store"
+            amount = "5"
+            name = "Game"
+            "#,
+        )
+        .unwrap();
+        let name = |payee, cents| p.label_for(payee, cents).map(|r| r.name.as_str());
+        assert_eq!(name("APP STORE CA", -999), Some("Cloud storage"));
+        assert_eq!(name("APP STORE CA", -1099), Some("Cloud storage"));
+        assert_eq!(name("APP STORE CA", -500), Some("Game"));
+        assert_eq!(name("APP STORE CA", -1000), None);
+        assert_eq!(name("OTHER", -999), None);
+    }
+
+    #[test]
+    fn bad_labels_are_refused() {
+        let path = std::env::temp_dir().join(format!("bank-drop-label-{}", std::process::id()));
+        let load = |amount: &str, contains: &str| {
+            let t =
+                format!("[[label]]\ncontains = \"{contains}\"\namount = {amount}\nname = \"X\"\n");
+            std::fs::write(&path, t).unwrap();
+            Profiles::load(&path)
+        };
+        assert!(load("\"9.99\"", "A").is_ok());
+        assert!(load("\"abc\"", "A").is_err());
+        assert!(load("[]", "A").is_err());
+        assert!(load("\"9.99\"", " ").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

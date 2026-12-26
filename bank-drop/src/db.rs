@@ -94,6 +94,10 @@ CREATE TABLE IF NOT EXISTS transfer_pairs (  -- both ways round, so either side 
     txn_id INTEGER PRIMARY KEY REFERENCES txns(id),
     other_id INTEGER NOT NULL REFERENCES txns(id)
 );
+CREATE TABLE IF NOT EXISTS txn_labels (  -- names given by [[label]] rules
+    txn_id INTEGER PRIMARY KEY REFERENCES txns(id),
+    label TEXT NOT NULL
+);
 "#;
 
 pub struct Db {
@@ -386,21 +390,35 @@ impl Db {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut warnings = Vec::new();
         {
-            // Categories.
-            let rows: Vec<(i64, String)> = {
+            // Labels and categories.
+            tx.execute("DELETE FROM txn_labels", [])
+                .map_err(|e| e.to_string())?;
+            let rows: Vec<(i64, String, i64)> = {
                 let mut st = tx
-                    .prepare("SELECT id, payee FROM txns")
+                    .prepare("SELECT id, payee, amount_cents FROM txns")
                     .map_err(|e| e.to_string())?;
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map_err(|e| e.to_string())?
                     .collect::<Result<_, _>>()
                     .map_err(|e| e.to_string())?
             };
+            let mut name = tx
+                .prepare("INSERT INTO txn_labels (txn_id, label) VALUES (?1, ?2)")
+                .map_err(|e| e.to_string())?;
             let mut up = tx
                 .prepare("UPDATE txns SET category = ?1 WHERE id = ?2")
                 .map_err(|e| e.to_string())?;
-            for (id, payee) in rows {
-                up.execute(params![profiles.category_for(&payee), id])
+            for (id, payee, cents) in rows {
+                let rule = profiles.label_for(&payee, cents);
+                if let Some(r) = rule {
+                    name.execute(params![id, r.name.trim()])
+                        .map_err(|e| e.to_string())?;
+                }
+                let category = rule
+                    .and_then(|r| r.category.as_deref())
+                    .map(|c| c.trim().to_string())
+                    .unwrap_or_else(|| profiles.category_for(&payee));
+                up.execute(params![category, id])
                     .map_err(|e| e.to_string())?;
             }
 
