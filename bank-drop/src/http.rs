@@ -1,4 +1,5 @@
-//! HTTP: `POST /upload` for the Shortcut, `POST /mcp` for Claude, `GET /health`.
+//! HTTP: `POST /upload` for the Shortcut, `POST /mcp` for Claude, `GET /` for the web page
+//! (see `ui`), `GET /health`.
 //!
 //! `/mcp` is MCP Streamable HTTP (2025-06-18), stateless, JSON responses only, like
 //! maildir-mcp-server. Put the service behind Cloudflare Tunnel with two Access
@@ -8,6 +9,7 @@
 
 use crate::intake::App;
 use crate::multipart;
+use crate::ui;
 use serde_json::Value;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -22,14 +24,19 @@ pub struct Config {
     pub upload_token: Option<String>,
     pub mcp_token: Option<String>,
     pub allowed_origins: Vec<String>,
+    /// Hostnames the web page may be opened under, besides this computer.
+    pub ui_hosts: Vec<String>,
+    /// Off when the port is open to the network, where the page would have no login.
+    pub ui: bool,
     pub max_upload: u64,
 }
 
 pub fn serve(app: App, cfg: Config) -> Result<(), String> {
     let server = Arc::new(Server::http(cfg.addr).map_err(|e| format!("bind {}: {e}", cfg.addr))?);
     eprintln!(
-        "bank-drop: listening on http://{} (/upload, /mcp)",
-        cfg.addr
+        "bank-drop: listening on http://{} (/upload, /mcp{})",
+        cfg.addr,
+        if cfg.ui { ", web page at /" } else { "" }
     );
     let app = Mutex::new(app);
     std::thread::scope(|s| {
@@ -58,8 +65,55 @@ fn handle(app: &Mutex<App>, cfg: &Config, req: Request) {
         "/health" => reply(req, text(200, "ok")),
         "/upload" => upload(app, cfg, req),
         "/mcp" => mcp(app, cfg, req),
+        p if cfg.ui && (ui::asset(p).is_some() || p.starts_with("/api/")) => {
+            web(app, cfg, req, &path)
+        }
         _ => reply(req, text(404, "not found")),
     }
+}
+
+fn web(app: &Mutex<App>, cfg: &Config, req: Request, path: &str) {
+    let local_peer = req.remote_addr().is_some_and(|a| a.ip().is_loopback());
+    let proxied = ["Cf-Ray", "Cf-Connecting-Ip", "X-Forwarded-For", "Forwarded"]
+        .iter()
+        .any(|h| header(&req, h).is_some());
+    if !ui::host_allowed(header(&req, "Host"), local_peer, proxied, &cfg.ui_hosts) {
+        return reply(
+            req,
+            text(
+                403,
+                "the web page is not enabled for this address (BANK_DROP_UI_HOSTS)",
+            ),
+        );
+    }
+    if *req.method() != Method::Get {
+        return reply(
+            req,
+            text(405, "method not allowed").with_header(hdr("Allow", "GET")),
+        );
+    }
+    let resp = if let Some((kind, body)) = ui::asset(path) {
+        Response::from_string(body).with_header(hdr("Content-Type", kind))
+    } else {
+        let query = req.url().split_once('?').map_or("", |(_, q)| q).to_string();
+        let name = path.strip_prefix("/api/").unwrap_or("");
+        let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = app.reload(false) {
+            eprintln!("bank-drop: reload: {e}");
+        }
+        match ui::api(&app, name, &query) {
+            Some(Ok(v)) => json(200, &v),
+            Some(Err(e)) => json(400, &serde_json::json!({ "error": e })),
+            None => json(404, &serde_json::json!({ "error": "not found" })),
+        }
+    };
+    reply(
+        req,
+        resp.with_header(hdr("Content-Security-Policy", ui::CSP))
+            .with_header(hdr("X-Content-Type-Options", "nosniff"))
+            .with_header(hdr("Referrer-Policy", "no-referrer"))
+            .with_header(hdr("Cache-Control", "no-store")),
+    );
 }
 
 fn authorized(req: &Request, token: &Option<String>) -> bool {

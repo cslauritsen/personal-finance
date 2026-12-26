@@ -8,6 +8,8 @@ A collection point for monthly bank downloads, so budgeting works without Plaid.
 - `POST /mcp` is a read-only MCP server (Streamable HTTP, stateless, like
   maildir-mcp-server) that lets Claude ask about accounts, coverage, transactions, totals
   and possible duplicates.
+- `GET /` is a read-only web page with balances, monthly totals by category, transactions,
+  a month comparison, possible duplicates and files received.
 
 ```
 cargo build --release
@@ -64,7 +66,7 @@ Settings can come from flags or the environment: `BANK_DROP_STORE`, `PAPRA_INGES
 `BANK_DROP_KEEP_PDFS=1` (also keep PDFs in the store), `BANK_DROP_HTTP`,
 `BANK_DROP_MAX_UPLOAD_MB` (default 25), `UPLOAD_TOKEN` and `MCP_TOKEN` (optional bearer
 tokens, required when binding to a non-loopback address unless `BANK_DROP_BEHIND_PROXY=1`),
-`MCP_HTTP_ALLOWED_ORIGINS`.
+`MCP_HTTP_ALLOWED_ORIGINS`, `BANK_DROP_UI_HOSTS` (see Web page).
 
 ## Store layout
 
@@ -77,13 +79,22 @@ rejected/                                           other types, files that fail
 pdf/                                                PDFs, only with BANK_DROP_KEEP_PDFS or no Papra folder
 pdf-sent.log                                        one line per PDF handed to Papra
 bank.db                                             SQLite, rebuildable from the files above
-profiles.toml                                       CSV layouts and category rules (examples/)
+profiles.toml                                       CSV layouts, category rules and bank names (examples/)
 decisions.toml                                      your answers on possible duplicates (examples/)
 ```
 
 The bank and account come from the file itself (OFX `<FI>`, `BANKACCTFROM`/`CCACCTFROM`;
 a matching CSV profile), so uploads need no routing. Full account numbers stay in the raw
 files; the database and the MCP tools only use a hash and the last four digits.
+
+Some banks' files give a number instead of a name. To show another name, add this to
+`profiles.toml`; `match` is the whole name as it appears now, ignoring case:
+
+```
+[[institution]]
+match = "12345"
+name = "Example Credit Union"
+```
 
 ## Duplicates
 
@@ -119,6 +130,19 @@ Transfers between your own accounts (equal and opposite amounts, different accou
 `list_transactions`, `summarize`, `compare_months`, `list_files`,
 `list_possible_duplicates`. Prompts: `monthly_review`, `subscription_check`.
 
+## Web page
+
+Open <http://localhost:1214/>. It reads `/api/...`, which returns what the MCP tools return,
+and it loads nothing from other sites. Untick a category to leave it out of the totals;
+`Card payments` and `Account transfers` start unticked, and the choice is kept in that browser.
+
+The page has no login of its own, so it refuses every hostname except this computer's until
+you list yours in `BANK_DROP_UI_HOSTS`. Set that only after Cloudflare Access covers the
+hostname (see below). It is off when the port is open to the network with bearer tokens.
+
+`ui/app.css` is built with Tailwind and committed, so the Rust build doesn't need Node.
+After changing classes in `ui/`: `cd ui && npm ci && npm run css`.
+
 ## Papra
 
 Turn on folder ingestion and point `--papra-dir` at your organization's folder:
@@ -139,6 +163,11 @@ Access applications on the hostname, split by path:
 
 - `/upload`: a Service Auth policy that allows only the Shortcut's service token.
 - `/mcp`: the login policy your other Claude connectors use.
+
+For the web page, first add a third application for the whole hostname (no path) that allows
+only you. Access uses the most specific path, so the two above keep their own policies and
+anything else needs your login. Check in a private window that `https://<host>/` asks you to
+sign in, then set `BANK_DROP_UI_HOSTS=<host>` and restart.
 
 ## iOS Shortcut
 

@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "description": "Only builds app.css, which is committed; the Rust build doesn't need Node.",
+  "scripts": {
+    "css": "tailwindcss -i input.css -o app.css --minify"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "tailwindcss": "4.3.5"
+  }
+}

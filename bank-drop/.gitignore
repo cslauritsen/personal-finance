@@ -1,3 +1,4 @@
 .env
 data/
 *.tgz
+ui/node_modules/

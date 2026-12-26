@@ -574,6 +574,51 @@ mod tests {
     }
 
     #[test]
+    fn renames_institutions() {
+        let root = tmp("rename");
+        let cfg = || Config {
+            root: root.clone(),
+            papra_dir: None,
+            keep_pdfs: false,
+        };
+        let profiles = root.join("profiles.toml");
+        let name = |app: &App| -> String {
+            app.db
+                .conn
+                .query_row("SELECT institution FROM accounts", [], |r| r.get(0))
+                .unwrap()
+        };
+        let mut app = App::open(cfg()).unwrap();
+        app.receive("nov.qfx", OFX.as_bytes(), None).unwrap();
+        assert_eq!(name(&app), "Example Bank");
+
+        // Matches the whole name, ignoring case.
+        fs::write(
+            &profiles,
+            "[[institution]]\nmatch = \"example bank\"\nname = \"My CU\"\n",
+        )
+        .unwrap();
+        app.reload(true).unwrap();
+        assert_eq!(name(&app), "My CU");
+
+        // Another file for the account lands on the same, still renamed, account.
+        let later = OFX.replace("<FITID>A1", "<FITID>B1");
+        let r = app.receive("dec.qfx", later.as_bytes(), None).unwrap();
+        assert!(r.contains("(My CU)") && r.contains("1 new"), "{r}");
+        assert_eq!(name(&app), "My CU");
+
+        // The rule survives a rebuild, and removing it brings the bank's own name back.
+        drop(app);
+        App::rebuild(cfg()).unwrap();
+        let mut app = App::open(cfg()).unwrap();
+        assert_eq!(name(&app), "My CU");
+        fs::write(&profiles, "").unwrap();
+        app.reload(true).unwrap();
+        assert_eq!(name(&app), "Example Bank");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn classifies() {
         assert_eq!(classify("a.PDF", b"x"), Kind::Pdf);
         assert_eq!(classify("a.bin", b"%PDF-1.4"), Kind::Pdf);

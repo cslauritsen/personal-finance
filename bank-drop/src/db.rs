@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     acct_type TEXT NOT NULL,
     last4 TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS institution_names (  -- names from the files, for renamed accounts
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+    original TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS coverage (
     account_id INTEGER NOT NULL REFERENCES accounts(id),
     file_id INTEGER NOT NULL REFERENCES files(id),
@@ -396,6 +400,8 @@ impl Db {
                     .map_err(|e| e.to_string())?;
             }
 
+            apply_institution_names(&tx, profiles)?;
+
             // Duplicate decisions.
             tx.execute_batch(
                 "UPDATE txns SET dup_of = NULL; UPDATE dup_candidates SET verdict = NULL;",
@@ -558,6 +564,43 @@ fn pair_transfers(rows: &[(i64, i64, String, i64)]) -> Vec<(i64, i64)> {
         }
     }
     out
+}
+
+/// Shows banks under the names in profiles.toml. Puts the names from the files back first,
+/// so changing or removing a rule takes effect.
+fn apply_institution_names(conn: &Connection, profiles: &Profiles) -> Result<(), String> {
+    conn.execute_batch(
+        "UPDATE accounts SET institution =
+             (SELECT original FROM institution_names WHERE account_id = accounts.id)
+         WHERE id IN (SELECT account_id FROM institution_names);
+         DELETE FROM institution_names;",
+    )
+    .map_err(|e| e.to_string())?;
+    let rows: Vec<(i64, String)> = {
+        let mut st = conn
+            .prepare("SELECT id, institution FROM accounts")
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (id, original) in rows {
+        let Some(name) = profiles.institution_name(&original) else {
+            continue;
+        };
+        conn.execute(
+            "INSERT INTO institution_names (account_id, original) VALUES (?1, ?2)",
+            params![id, original],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE accounts SET institution = ?1 WHERE id = ?2",
+            params![name, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 struct DbRef<'a> {

@@ -25,3 +25,8 @@ contains = ["KROGER", "GIANT EAGLE", "MARC'S", "ALDI"]
 [[category]]
 name = "Fuel"
 contains = ["SHELL", "SPEEDWAY", "SUNOCO"]
+
+# Show a bank under another name; match is the whole name as its files give it.
+[[institution]]
+match = "12345"
+name = "Example Credit Union"
