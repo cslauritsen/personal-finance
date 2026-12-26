@@ -94,6 +94,10 @@ CREATE TABLE IF NOT EXISTS transfer_pairs (  -- both ways round, so either side 
     txn_id INTEGER PRIMARY KEY REFERENCES txns(id),
     other_id INTEGER NOT NULL REFERENCES txns(id)
 );
+CREATE TABLE IF NOT EXISTS account_names (  -- names given by [[account]] rules
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+    name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS txn_labels (  -- names given by [[label]] rules
     txn_id INTEGER PRIMARY KEY REFERENCES txns(id),
     label TEXT NOT NULL
@@ -423,6 +427,7 @@ impl Db {
             }
 
             apply_institution_names(&tx, profiles)?;
+            apply_account_names(&tx, profiles)?;
 
             // Duplicate decisions.
             tx.execute_batch(
@@ -626,6 +631,31 @@ fn apply_institution_names(conn: &Connection, profiles: &Profiles) -> Result<(),
             params![name, id],
         )
         .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Refills `account_names`. Runs after the banks are renamed, since rules use shown names.
+fn apply_account_names(conn: &Connection, profiles: &Profiles) -> Result<(), String> {
+    conn.execute("DELETE FROM account_names", [])
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(i64, String, String)> = {
+        let mut st = conn
+            .prepare("SELECT id, institution, last4 FROM accounts")
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (id, institution, last4) in rows {
+        if let Some(name) = profiles.account_name(&institution, &last4) {
+            conn.execute(
+                "INSERT INTO account_names (account_id, name) VALUES (?1, ?2)",
+                params![id, name],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

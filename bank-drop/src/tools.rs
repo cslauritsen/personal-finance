@@ -5,6 +5,7 @@ use crate::intake::App;
 use crate::model;
 use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 pub fn definitions() -> Value {
     let ro = json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
@@ -31,7 +32,7 @@ pub fn definitions() -> Value {
             "name": "balance_history",
             "description": "Balances the banks reported in uploaded files, newest first: one per account per file. These are snapshots, not worked out from transactions.",
             "inputSchema": { "type": "object", "properties": {
-                "account": { "type": "string", "description": "Last 4 digits, or part of the bank name" },
+                "account": { "type": "string", "description": "Last 4 digits, or part of the bank or account name" },
                 "limit": { "type": "integer", "description": "Default 100, max 1000" }
             } },
             "annotations": ro
@@ -48,7 +49,7 @@ pub fn definitions() -> Value {
             "name": "list_transactions",
             "description": "Transactions, newest first. Amounts are negative for money out. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
             "inputSchema": { "type": "object", "properties": with(json!({
-                "account": { "type": "string", "description": "Last 4 digits, or part of the bank name" },
+                "account": { "type": "string", "description": "Last 4 digits, or part of the bank or account name" },
                 "category": { "type": "string" },
                 "text": { "type": "string", "description": "Case-insensitive match in payee, label or memo. An amount such as 53.99 also finds that exact amount, in or out; -53.99 only out, +53.99 only in" },
                 "transfer_id": { "type": "string", "description": "Id of either side of a transfer between own accounts; returns both sides" },
@@ -207,9 +208,11 @@ impl Filter {
     fn account(&mut self, args: &Value) {
         if let Some(a) = s(args, "account") {
             self.add(
-                "(a.last4 = ? OR lower(a.institution) LIKE ?)",
+                "(a.last4 = ? OR lower(a.institution) LIKE ?
+                  OR a.id IN (SELECT account_id FROM account_names WHERE lower(name) LIKE ?))",
                 vec![
                     a.to_string().into(),
+                    format!("%{}%", a.to_lowercase()).into(),
                     format!("%{}%", a.to_lowercase()).into(),
                 ],
             );
@@ -217,6 +220,33 @@ impl Filter {
     }
     fn where_sql(&self) -> String {
         self.sql.join(" AND ")
+    }
+}
+
+/// Names from `[[account]]` rules, by bank, type and last 4.
+struct Names(HashMap<(String, String, String), String>);
+
+impl Names {
+    fn load(c: &Connection) -> Result<Names, String> {
+        let mut st = c
+            .prepare(
+                "SELECT a.institution, a.acct_type, a.last4, n.name
+                 FROM account_names n JOIN accounts a ON a.id = n.account_id",
+            )
+            .map_err(|e| e.to_string())?;
+        st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map(Names)
+            .map_err(|e| e.to_string())
+    }
+
+    /// "Household checking (1234)" if the owner named it, else "Checking 1234 (Bank)".
+    fn label(&self, inst: &str, ty: &str, last4: &str) -> String {
+        match self.0.get(&(inst.into(), ty.into(), last4.into())) {
+            Some(name) => format!("{name} ({last4})"),
+            None => label(inst, ty, last4),
+        }
     }
 }
 
@@ -230,6 +260,7 @@ fn label(inst: &str, ty: &str, last4: &str) -> String {
 }
 
 fn list_accounts(c: &Connection) -> Result<Value, String> {
+    let names = Names::load(c)?;
     let mut st = c
         .prepare(
             "SELECT a.id, a.institution, a.acct_type, a.last4,
@@ -251,7 +282,7 @@ fn list_accounts(c: &Connection) -> Result<Value, String> {
             let ty: String = r.get(2)?;
             let last4: String = r.get(3)?;
             Ok(json!({
-                "account": label(&inst, &ty, &last4),
+                "account": names.label(&inst, &ty, &last4),
                 "institution": inst, "type": ty, "last4": last4,
                 "first_day": r.get::<_, Option<String>>(4)?,
                 "last_day": r.get::<_, Option<String>>(5)?,
@@ -269,6 +300,7 @@ fn list_accounts(c: &Connection) -> Result<Value, String> {
 }
 
 fn balance_history(c: &Connection, args: &Value) -> Result<Value, String> {
+    let names = Names::load(c)?;
     let limit = args
         .get("limit")
         .and_then(Value::as_i64)
@@ -283,6 +315,7 @@ fn balance_history(c: &Connection, args: &Value) -> Result<Value, String> {
              JOIN accounts a ON a.id = b.account_id
              JOIN files f ON f.id = b.file_id
              WHERE ?1 = '' OR instr(lower(a.last4), ?1) > 0 OR instr(lower(a.institution), ?1) > 0
+                OR a.id IN (SELECT account_id FROM account_names WHERE instr(lower(name), ?1) > 0)
              ORDER BY b.as_of DESC, b.file_id DESC, a.last4 LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
@@ -292,7 +325,7 @@ fn balance_history(c: &Connection, args: &Value) -> Result<Value, String> {
             let ty: String = r.get(1)?;
             let last4: String = r.get(2)?;
             Ok(json!({
-                "account": label(&inst, &ty, &last4),
+                "account": names.label(&inst, &ty, &last4),
                 "as_of": r.get::<_, String>(3)?,
                 "balance": db::format_cents(r.get(4)?),
                 "available": r.get::<_, Option<i64>>(5)?.map(db::format_cents),
@@ -306,6 +339,7 @@ fn balance_history(c: &Connection, args: &Value) -> Result<Value, String> {
 }
 
 fn coverage(c: &Connection, args: &Value) -> Result<Value, String> {
+    let names = Names::load(c)?;
     let month = s(args, "month")
         .map(String::from)
         .unwrap_or_else(last_month);
@@ -381,7 +415,7 @@ fn coverage(c: &Connection, args: &Value) -> Result<Value, String> {
                 .collect()
         };
         out.push(json!({
-            "account": label(&inst, &ty, &last4),
+            "account": names.label(&inst, &ty, &last4),
             "complete": gaps.is_empty(),
             "covered": fmt(&merged),
             "missing": fmt(&gaps),
@@ -391,6 +425,7 @@ fn coverage(c: &Connection, args: &Value) -> Result<Value, String> {
 }
 
 fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
+    let names = Names::load(c)?;
     let mut f = Filter::new();
     f.range(args)?;
     f.account(args);
@@ -466,7 +501,7 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
                 "amount": format_cents(r.get(2)?),
                 "payee": r.get::<_, String>(3)?,
                 "category": r.get::<_, String>(5)?,
-                "account": label(&r.get::<_, String>(8)?, &r.get::<_, String>(9)?, &r.get::<_, String>(10)?),
+                "account": names.label(&r.get::<_, String>(8)?, &r.get::<_, String>(9)?, &r.get::<_, String>(10)?),
                 "source": format!("{} line {}", r.get::<_, String>(11)?, r.get::<_, i64>(12)?),
             });
             if let Some(m) = r.get::<_, Option<String>>(4)? {
@@ -479,7 +514,7 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
                 v["transfer"] = json!(true);
                 if let Some(inst) = r.get::<_, Option<String>>(14)? {
                     v["transfer_account"] =
-                        json!(label(&inst, &r.get::<_, String>(15)?, &r.get::<_, String>(16)?));
+                        json!(names.label(&inst, &r.get::<_, String>(15)?, &r.get::<_, String>(16)?));
                 }
             }
             if r.get::<_, bool>(7)? {
@@ -504,7 +539,10 @@ fn summarize(c: &Connection, args: &Value) -> Result<Value, String> {
     let group = match s(args, "group_by").unwrap_or("category") {
         "category" => "t.category",
         "payee" => "coalesce((SELECT label FROM txn_labels WHERE txn_id = t.id), t.norm_payee)",
-        "account" => "a.institution || ' ' || a.acct_type || ' ' || a.last4",
+        "account" => {
+            "coalesce((SELECT name || ' (' || a.last4 || ')' FROM account_names WHERE account_id = a.id),
+                      a.institution || ' ' || a.acct_type || ' ' || a.last4)"
+        }
         other => {
             return Err(format!(
                 "group_by must be category, payee or account, got {other:?}"
@@ -633,6 +671,7 @@ fn list_files(app: &App, args: &Value) -> Result<Value, String> {
 }
 
 fn list_dups(c: &Connection, args: &Value) -> Result<Value, String> {
+    let names = Names::load(c)?;
     let limit = int(args, "limit", 50, 500);
     let decided = args
         .get("include_decided")
@@ -674,7 +713,7 @@ fn list_dups(c: &Connection, args: &Value) -> Result<Value, String> {
                 _ => "added by hand in decisions.toml",
             };
             Ok(json!({
-                "account": label(&r.get::<_, String>(16)?, &r.get::<_, String>(17)?, &r.get::<_, String>(18)?),
+                "account": names.label(&r.get::<_, String>(16)?, &r.get::<_, String>(17)?, &r.get::<_, String>(18)?),
                 "reason": reason,
                 "explanation": explain,
                 "decision": r.get::<_, Option<String>>(1)?,
@@ -783,6 +822,20 @@ mod tests {
         assert_eq!(ids(json!({ "text": "+53.99" })), ["t_bb"]);
         assert_eq!(ids(json!({ "text": "ring" })), ["t_cc"]);
         assert_eq!(ids(json!({ "text": "doorbell" })), ["t_cc"]);
+        db.conn
+            .execute("INSERT INTO account_names VALUES (1, 'Household')", [])
+            .unwrap();
+        assert_eq!(ids(json!({ "account": "household" })), ["t_aa"]);
+        assert_eq!(ids(json!({ "account": "1111" })), ["t_aa"]);
+        let accounts = list_accounts(&db.conn).unwrap().to_string();
+        assert!(accounts.contains("Household (1111)"), "{accounts}");
+        let by = summarize(
+            &db.conn,
+            &json!({ "group_by": "account", "month": "2026-01" }),
+        )
+        .unwrap()
+        .to_string();
+        assert!(!by.contains("CU checking 1111"), "{by}");
         let by_payee = summarize(
             &db.conn,
             &json!({ "group_by": "payee", "month": "2026-01" }),
