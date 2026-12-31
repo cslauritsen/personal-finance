@@ -294,15 +294,19 @@ pub fn format_cents(c: i64) -> String {
 impl Db {
     pub fn open(path: &Path) -> Result<Db, String> {
         let conn = Connection::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        conn.execute_batch(SCHEMA)
-            .map_err(|e| format!("schema: {e}"))?;
+        for sql in [SCHEMA, crate::shop::SCHEMA, crate::ledger::SCHEMA] {
+            conn.execute_batch(sql)
+                .map_err(|e| format!("schema: {e}"))?;
+        }
         Ok(Db { conn })
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Db {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        for sql in [SCHEMA, crate::shop::SCHEMA, crate::ledger::SCHEMA] {
+            conn.execute_batch(sql).unwrap();
+        }
         Db { conn }
     }
 
@@ -498,6 +502,7 @@ impl Db {
                     link.execute([id, other]).map_err(|e| e.to_string())?;
                 }
             }
+            crate::ledger::rebuild(&tx, profiles)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(warnings)

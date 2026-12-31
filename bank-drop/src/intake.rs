@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! raw/<institution>/<acct-last4>/<sha256-12>_<name>   export files, never edited
+//! raw/amazon/<kind>/<sha256-12>_<name>                Amazon's order, digital and refund files
 //! unknown/<sha256-12>_<name>                          exports no CSV profile matched yet, QIF
 //! rejected/<sha256-12>_<name>                         other types, and exports that failed to parse
 //! pdf/<sha256-12>_<name>                              PDFs, only with --keep-pdfs or no Papra folder
@@ -15,7 +16,7 @@
 use crate::db::{self, Db, Decisions, ImportStats};
 use crate::model::ParsedFile;
 use crate::profiles::Profiles;
-use crate::{csvparse, multipart, ofx};
+use crate::{amazon, csvparse, multipart, ofx, shop};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -218,6 +219,9 @@ impl App {
                 let profile =
                     csvparse::match_profile(data, &name, &self.profiles.csv, hint).cloned();
                 match profile {
+                    None if amazon::detect(data).is_some() => {
+                        self.receive_amazon(&name, &stored, &sha, data, &received_at)
+                    }
                     None => self.park(
                         &name,
                         &stored,
@@ -276,6 +280,36 @@ impl App {
                 "not a type I take (PDF, QFX, OFX, QBO, CSV, QIF)",
             ),
         }
+    }
+
+    fn receive_amazon(
+        &mut self,
+        name: &str,
+        stored: &str,
+        sha: &str,
+        data: &[u8],
+        at: &str,
+    ) -> Result<String, String> {
+        let kind = amazon::detect(data).ok_or("not an Amazon export")?;
+        let parsed = match amazon::parse(data, kind) {
+            Ok(p) => p,
+            Err(e) => {
+                return self.park(name, stored, sha, data, at, "csv", "rejected", "error", &e);
+            }
+        };
+        let dir = self.cfg.root.join("raw/amazon").join(kind.dir());
+        let p = free_path(&dir, stored);
+        write_atomic(&p, data)?;
+        let rel = self.rel(&p);
+        let file_id = self
+            .db
+            .add_file(sha, name, Some(&rel), "csv", "parsed", None, at)?;
+        let (n, first, last) = shop::import(&mut self.db.conn, file_id, amazon::SHOP, &parsed)?;
+        self.reload(true)?;
+        Ok(format!(
+            "{name}: Amazon {}, {first} to {last}: {n} rows",
+            kind.dir()
+        ))
     }
 
     fn receive_pdf(

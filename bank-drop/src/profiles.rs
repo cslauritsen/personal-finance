@@ -32,11 +32,15 @@
 //! contains = "APP STORE"                    # case-insensitive, on the payee
 //! amount = ["9.99", "10.99"]                # exact, sign ignored; one or a list
 //! name = "Cloud storage"                    # shown with the payee
-//! category = "Subscriptions"                # optional, wins over [[category]]
+//! category = "Subscriptions"                # optional, wins over [[category]]//!
+//! [[shop]]                                  # itemizes a shop's charges; see ShopRules
+//! name = "Amazon"
+//! not_mine = ["3333"]
 //! ```
 
 use crate::model::parse_amount_cents;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -52,6 +56,90 @@ pub struct Profiles {
     pub account: Vec<AccountRule>,
     #[serde(default)]
     pub label: Vec<LabelRule>,
+    #[serde(default)]
+    pub shop: Vec<ShopRules>,
+}
+
+/// How a shop's order export meets the card charges. See `ledger`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ShopRules {
+    /// As its reader calls it: `Amazon`.
+    pub name: String,
+    /// Card number as the shop shows it, to the last 4 its bank file has, when they differ.
+    #[serde(default)]
+    pub cards: HashMap<String, String>,
+    /// Cards other people pay with: their orders are listed but never counted.
+    #[serde(default)]
+    pub not_mine: Vec<String>,
+    /// Payees whose charges the export explains, and exceptions to them.
+    #[serde(default)]
+    pub charges: Vec<String>,
+    #[serde(default)]
+    pub not_charges: Vec<String>,
+    /// The shop's department to your category; others keep the shop's name for it.
+    #[serde(default)]
+    pub departments: HashMap<String, String>,
+    /// By product name; wins over the department.
+    #[serde(default)]
+    pub item: Vec<CategoryRule>,
+}
+
+impl ShopRules {
+    /// Amazon's payees are known; other shops name theirs in `charges`.
+    fn amazon() -> Self {
+        ShopRules {
+            name: crate::amazon::SHOP.into(),
+            ..Default::default()
+        }
+        .with_defaults()
+    }
+
+    fn with_defaults(mut self) -> Self {
+        if self.name == crate::amazon::SHOP {
+            let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect();
+            if self.charges.is_empty() {
+                self.charges = v(&["AMAZON", "AMZN", "AUDIBLE", "KINDLE SVCS", "PRIME VIDEO"]);
+            }
+            if self.not_charges.is_empty() {
+                self.not_charges = v(&["AMAZON WEB SERVICES"]);
+            }
+        }
+        self
+    }
+
+    pub fn is_charge(&self, payee: &str) -> bool {
+        let p = payee.to_uppercase();
+        let any = |v: &[String]| {
+            v.iter()
+                .any(|w| !w.trim().is_empty() && p.contains(&w.trim().to_uppercase()))
+        };
+        any(&self.charges) && !any(&self.not_charges)
+    }
+
+    pub fn category_for(&self, product: &str, department: &str) -> String {
+        if let Some(c) = first_match(&self.item, product) {
+            return c.to_string();
+        }
+        match self.departments.get(department) {
+            Some(c) => c.trim().to_string(),
+            None if department.is_empty() => format!("{}, other", self.name),
+            None => department.to_string(),
+        }
+    }
+}
+
+/// First rule with a word that appears in the text.
+fn first_match<'a>(rules: &'a [CategoryRule], text: &str) -> Option<&'a str> {
+    let t = text.to_uppercase();
+    rules
+        .iter()
+        .find(|r| {
+            r.contains
+                .iter()
+                .any(|w| !w.is_empty() && t.contains(&w.to_uppercase()))
+        })
+        .map(|r| r.name.as_str())
 }
 
 /// Shows one account under a name of the owner's choosing.
@@ -144,6 +232,10 @@ pub struct CsvProfile {
 pub struct CategoryRule {
     pub name: String,
     pub contains: Vec<String>,
+    /// Money moving between your own accounts, such as card payments: never spending or
+    /// income, even when the other account's file is missing.
+    #[serde(default)]
+    pub transfer: bool,
 }
 
 fn default_account_type() -> String {
@@ -170,6 +262,11 @@ impl Profiles {
                     path.display(),
                     c.name
                 ));
+            }
+        }
+        for r in &p.shop {
+            if r.name.trim().is_empty() {
+                return Err(format!("{}: shop needs a name", path.display()));
             }
         }
         for r in &p.institution {
@@ -203,6 +300,20 @@ impl Profiles {
             }
         }
         Ok(p)
+    }
+
+    /// Rules for every shop; Amazon works without any.
+    pub fn shops(&self) -> Vec<ShopRules> {
+        let mut v: Vec<ShopRules> = self
+            .shop
+            .iter()
+            .cloned()
+            .map(ShopRules::with_defaults)
+            .collect();
+        if !v.iter().any(|r| r.name == crate::amazon::SHOP) {
+            v.push(ShopRules::amazon());
+        }
+        v
     }
 
     /// The name to show for a bank, if a rule renames it.
@@ -239,16 +350,13 @@ impl Profiles {
 
     /// First rule whose words appear in the payee, else `Uncategorized`.
     pub fn category_for(&self, payee: &str) -> String {
-        let p = payee.to_uppercase();
-        self.category
-            .iter()
-            .find(|r| {
-                r.contains
-                    .iter()
-                    .any(|w| !w.is_empty() && p.contains(&w.to_uppercase()))
-            })
-            .map(|r| r.name.clone())
-            .unwrap_or_else(|| "Uncategorized".into())
+        first_match(&self.category, payee)
+            .unwrap_or("Uncategorized")
+            .to_string()
+    }
+
+    pub fn is_transfer_category(&self, name: &str) -> bool {
+        self.category.iter().any(|r| r.transfer && r.name == name)
     }
 }
 
@@ -339,5 +447,18 @@ mod tests {
         assert!(load("[]", "A").is_err());
         assert!(load("\"9.99\"", " ").is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn example_file_loads() {
+        let p: Profiles = toml::from_str(include_str!("../examples/profiles.toml")).unwrap();
+        assert!(p.is_transfer_category("Card payments"));
+        let shops = p.shops();
+        assert_eq!(shops.len(), 1);
+        assert!(shops[0].is_charge("AMAZON MKTPL*X"));
+        assert!(!shops[0].is_charge("AMAZON WEB SERVICES"));
+        assert_eq!(shops[0].category_for("Cat litter 40 lb", "Misc."), "Pets");
+        assert_eq!(shops[0].category_for("Soap", "Health and Beauty"), "Health");
+        assert_eq!(shops[0].category_for("Thing", ""), "Amazon, other");
     }
 }

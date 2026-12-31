@@ -9,14 +9,17 @@
 //! bank-drop health  [--http ADDR]
 //! ```
 
+mod amazon;
 mod csvparse;
 mod db;
 mod http;
 mod intake;
+mod ledger;
 mod model;
 mod multipart;
 mod ofx;
 mod profiles;
+mod shop;
 mod tools;
 mod ui;
 
