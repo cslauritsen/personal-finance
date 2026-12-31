@@ -127,7 +127,7 @@ purchase from the same seller for the same amount gets the same name.
 | Case | Caught by | Result |
 | --- | --- | --- |
 | Same file again | SHA-256 | Ignored |
-| Overlapping QFX/OFX downloads | `FITID` within the account | Merged |
+| Overlapping QFX/OFX downloads | `FITID` within the account | Merged, unless one file gives that id to two different amounts; then both stay |
 | Overlapping CSV downloads | Account, date, amount, cleaned payee and its count among identical rows in the file | Merged; two real identical purchases on one day stay two |
 | One account as both QFX and CSV | Same account and amount, similar payee, within 3 days | Flagged (`cross_format`) |
 | Bank changed the id (pending, then posted) | Same, different `FITID` | Flagged (`id_changed`) |
