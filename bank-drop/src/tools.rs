@@ -47,7 +47,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "list_transactions",
-            "description": "Transactions, newest first, with items and refunds from shops (Amazon) among them (kind shop_item, shop_refund). Amounts are negative for money out. Card charges in a category such as 'Amazon charges' are what those items cost: count one or the other, never both. Items marked not_counted are from before the ledger starts, or were paid with someone else's card, and are in no total. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
+            "description": "Transactions, newest first, with items and refunds from shops (Amazon) among them (kind shop_item, shop_refund). Amounts are negative for money out. Card charges in a category such as 'Amazon charges' are what those items cost: count one or the other, never both. Items marked not_counted were paid with someone else's card and are in no total. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
             "inputSchema": { "type": "object", "properties": with(json!({
                 "account": { "type": "string", "description": "Last 4 digits, or part of the bank or account name" },
                 "category": { "type": "string" },
@@ -91,7 +91,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "shop_spending",
-            "description": "What was bought at shops with an order export (Amazon) by category, net of refunds, over any period in the export, including years before the ledger starts and orders paid with someone else's card.",
+            "description": "What was bought at shops with an order export (Amazon) by category, net of refunds, over any period in the export, including orders paid with someone else's card.",
             "inputSchema": { "type": "object", "properties": range.clone() },
             "annotations": ro
         },

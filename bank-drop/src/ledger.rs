@@ -6,6 +6,7 @@
 //!
 //! - A card charge from a shop goes to its clearing account (`Amazon clearing`), and each shipment moves
 //!   its cost from there to the categories of its items. What is left there is unexplained.
+//! - Purchases from before an account's file begins count as spending, against equity.
 //! - Part of an order can be paid from a gift card balance; see `gift_shares`.
 //! - A transfer between own accounts is one entry with no category.
 //! - Each account opens with the balance the bank reported, less the rows up to that day.
@@ -26,6 +27,11 @@ pub fn clearing(shop: &str) -> String {
 }
 fn gift_card(shop: &str) -> String {
     format!("{shop} gift card balance")
+}
+/// The other side of purchases no uploaded account can show: from before its file begins, or
+/// on a card that isn't here. Like an opening balance, it keeps the real accounts right.
+fn paid_elsewhere(shop: &str) -> String {
+    format!("{shop}, paid outside uploaded accounts")
 }
 /// Category of a bank row whose cost is counted through the items instead.
 pub fn charges_category(shop: &str) -> String {
@@ -77,19 +83,30 @@ struct Item {
     source: String,
 }
 
-/// One shop's items, and the days on which they explain its charges: from the first charge
-/// (or the configured start) to the end of the order export.
+/// One shop's items, and which days and accounts they can be checked against.
 struct Shop<'a> {
     rules: &'a ShopRules,
     items: Vec<Item>,
-    window: Option<(String, String)>,
+    /// The last day the export explains charges for; `None` without items.
+    end: Option<String>,
+    /// Per account (last 4), the first day its file can show this shop's charges.
+    first: HashMap<String, String>,
 }
 
 impl Shop<'_> {
-    fn within(&self, d: &str) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|(a, b)| d >= a.as_str() && d <= b.as_str())
+    fn covers(&self, d: &str) -> bool {
+        self.end.as_ref().is_some_and(|b| d <= b.as_str())
+    }
+
+    /// Whether a purchase on that day should show up as a charge on that account; on any
+    /// account, if the shop doesn't name the card.
+    fn charged(&self, last4: &str, d: &str) -> bool {
+        let first = if last4.is_empty() {
+            self.first.values().min()
+        } else {
+            self.first.get(last4)
+        };
+        first.is_some_and(|a| d >= a.as_str())
     }
 }
 
@@ -275,19 +292,18 @@ pub fn rebuild(c: &Connection, profiles: &Profiles) -> Result<(), String> {
         .map(|rules| {
             let items = load_items(c, rules)?;
             let last = items.iter().map(|x| x.date.as_str()).max();
-            let start = rules.start.clone().or_else(|| {
-                rows.iter()
-                    .find(|r| is_charge(r, rules))
-                    .map(|r| r.date.clone())
-            });
-            let window = match (start, last) {
-                (Some(a), Some(b)) => Some((a, shift_date(b, CHARGE_LAG_DAYS))),
-                _ => None,
-            };
+            let mut first: HashMap<String, String> = HashMap::new();
+            // Rows are in date order, so the first one seen is the earliest.
+            for r in rows.iter().filter(|r| r.cents < 0 && is_charge(r, rules)) {
+                first
+                    .entry(accounts[&r.account].2.clone())
+                    .or_insert_with(|| shift_date(&r.date, -CHARGE_LAG_DAYS));
+            }
             Ok(Shop {
                 rules,
+                end: last.map(|d| shift_date(d, CHARGE_LAG_DAYS)),
                 items,
-                window,
+                first,
             })
         })
         .collect::<Result<_, String>>()?;
@@ -365,14 +381,14 @@ pub fn rebuild(c: &Connection, profiles: &Profiles) -> Result<(), String> {
         let mut category = r.category.clone();
         if let Some(s) = shop {
             let name = &s.rules.name;
-            if s.within(&r.date) {
+            if s.covers(&r.date) {
                 set_txn
                     .execute(params![charges_category(name), r.id])
                     .map_err(err)?;
                 w.post(&r.date, &clearing(name), "clearing", -r.cents, src)?;
                 continue;
             }
-            if category == UNCATEGORIZED && s.window.as_ref().is_some_and(|x| r.date > x.1) {
+            if category == UNCATEGORIZED && s.end.is_some() {
                 category = not_itemized(name);
                 set_txn.execute(params![category, r.id]).map_err(err)?;
             }
@@ -475,24 +491,18 @@ fn post_shop(
     let err = |e: rusqlite::Error| e.to_string();
     let (rules, items) = (shop.rules, &shop.items);
     let (clearing, gift_account) = (clearing(&rules.name), gift_card(&rules.name));
-    let within = |d: &str| shop.within(d);
 
     // Shipments: one entry each, split by item.
-    let my_cards: HashSet<&str> = accounts.values().map(|a| a.2.as_str()).collect();
     // The last 4 its bank file has.
     let bank_card = |card: &str| rules.cards.get(card).map_or(card, |s| s.trim()).to_string();
     let not_mine = |card: &str| rules.not_mine.iter().any(|n| n.trim() == card);
-    let paid_from = |card: &str, gift: bool| -> (String, &'static str) {
-        if card.is_empty() {
-            if gift {
-                (gift_account.clone(), "asset")
-            } else {
-                (clearing.clone(), "clearing")
-            }
-        } else if my_cards.contains(bank_card(card).as_str()) {
-            (clearing.clone(), "clearing")
+    let paid_from = |card: &str, gift: bool, date: &str| -> (String, &'static str) {
+        if !shop.charged(&bank_card(card), date) {
+            (paid_elsewhere(&rules.name), "equity")
+        } else if card.is_empty() && gift {
+            (gift_account.clone(), "asset")
         } else {
-            (format!("Card {card} (not uploaded)"), "liability")
+            (clearing.clone(), "clearing")
         }
     };
     let mut set_item = c
@@ -501,7 +511,7 @@ fn post_shop(
     let mut shipments: BTreeMap<(&str, &str), Vec<&Item>> = BTreeMap::new();
     let mut orders: HashMap<&str, Vec<&Item>> = HashMap::new();
     for x in items {
-        let counts = within(&x.date) && !not_mine(&x.card);
+        let counts = !not_mine(&x.card);
         set_item
             .execute(params![x.category, counts, x.id])
             .map_err(err)?;
@@ -522,7 +532,7 @@ fn post_shop(
     let charges: Vec<Amount> = rows
         .iter()
         .filter(|r| {
-            r.cents < 0 && r.other.is_none() && rules.is_charge(&r.payee) && within(&r.date)
+            r.cents < 0 && r.other.is_none() && rules.is_charge(&r.payee) && shop.covers(&r.date)
         })
         .map(|r| Amount {
             day: day_number(&r.date).unwrap_or(0),
@@ -533,7 +543,7 @@ fn post_shop(
         .collect();
     let gifts = gift_shares(&ships, &charges);
     for (((date, _), split), (ship, gift)) in shipments.iter().zip(ships.iter().zip(gifts)) {
-        let (from, kind) = paid_from(&split[0].card, split[0].gift_card);
+        let (from, kind) = paid_from(&split[0].card, split[0].gift_card, date);
         // Only a card whose charges are here can show the shortfall.
         let gift = if kind == "clearing" { gift } else { 0 };
         w.entry += 1;
@@ -601,11 +611,11 @@ fn post_shop(
         let (card, gift) = left
             .first()
             .map_or((String::new(), false), |x| (x.card.clone(), x.gift_card));
-        let counts = within(date) && !not_mine(&card);
-        let (to, kind) = if to_gift.get(order) == Some(&true) {
+        let counts = shop.covers(date) && !not_mine(&card);
+        let (to, kind) = if to_gift.get(order) == Some(&true) && shop.charged("", date) {
             (gift_account.clone(), "asset")
         } else {
-            paid_from(&card, gift)
+            paid_from(&card, gift, date)
         };
         // An item is refunded once.
         let mut gone: Vec<usize> = hit.iter().map(|h| h.0).collect();
@@ -714,7 +724,7 @@ mod tests {
             .unwrap();
         let p: Profiles = toml::from_str(
             "[[category]]\nname = \"Card payments\"\ncontains = [\"CARD PAYMENT\"]\ntransfer = true\n\
-             [[shop]]\nname = \"Amazon\"\nstart = \"2026-01-01\"\ncards = { \"9\" = \"2222\" }\nnot_mine = [\"7\"]\n\
+             [[shop]]\nname = \"Amazon\"\ncards = { \"9\" = \"2222\" }\nnot_mine = [\"7\"]\n\
              [shop.departments]\nHealth = \"Health & beauty\"\n\
              [[shop]]\nname = \"Temu\"\ncharges = [\"TEMU\"]\n",
         )
@@ -742,9 +752,13 @@ mod tests {
         .collect();
         assert_eq!(got["Checking 1111 (CU)"], 10000, "the bank's own balance");
         assert_eq!(got["Amazon clearing"], 0);
-        assert_eq!(got["Kitchen"], 3000, "nothing from before the start");
+        assert_eq!(got["Kitchen"], 3000 + 9900, "older purchases count too");
         assert_eq!(got["Health & beauty"], 0, "bought and refunded");
-        assert_eq!(got["Card 8 (not uploaded)"], -600);
+        assert_eq!(
+            got["Amazon, paid outside uploaded accounts"],
+            -(9900 + 600),
+            "before the card file begins, and on a card that isn't here"
+        );
         assert_eq!(got["Amazon gift card balance"], -400);
         assert_eq!(got["Software"], 600);
         assert!(!got.contains_key("Digital content"), "listed in both files");

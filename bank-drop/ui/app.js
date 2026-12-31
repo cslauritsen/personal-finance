@@ -287,7 +287,7 @@ async function transactions(params) {
         t.transfer && (t.transfer_account
           ? h("a", { class: "tag hover:underline", title: "Show both sides", href: link("transactions", { transfer_id: t.id }) }, `transfer ${cents(t.amount) < 0 ? "to" : "from"} ${t.transfer_account}`)
           : h("span", { class: "tag" }, "transfer")),
-        t.not_counted && h("span", { class: "tag", title: "Bought before the ledger starts, or with someone else's card" }, "not in totals"),
+        t.not_counted && h("span", { class: "tag", title: "Paid with someone else's card" }, "not in totals"),
         t.possible_duplicate && h("a", { class: "tag hover:underline", href: link("duplicates") }, "possible duplicate"),
         t.label && h("span", { class: "block text-xs text-muted" }, t.payee),
         t.memo && t.memo !== t.payee && h("span", { class: "block text-xs text-muted" }, t.memo)),

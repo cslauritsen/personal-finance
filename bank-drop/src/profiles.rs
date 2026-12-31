@@ -66,9 +66,6 @@ pub struct Profiles {
 pub struct ShopRules {
     /// As its reader calls it: `Amazon`.
     pub name: String,
-    /// First day the items count; by default, the first charge from this shop.
-    #[serde(default)]
-    pub start: Option<String>,
     /// Card number as the shop shows it, to the last 4 its bank file has, when they differ.
     #[serde(default)]
     pub cards: HashMap<String, String>,
@@ -270,16 +267,6 @@ impl Profiles {
         for r in &p.shop {
             if r.name.trim().is_empty() {
                 return Err(format!("{}: shop needs a name", path.display()));
-            }
-            if let Some(d) = &r.start
-                && crate::model::day_number(d).map(crate::model::date_from_day_number)
-                    != Some(d.clone())
-            {
-                return Err(format!(
-                    "{}: shop {:?}: start must be YYYY-MM-DD, got {d:?}",
-                    path.display(),
-                    r.name
-                ));
             }
         }
         for r in &p.institution {

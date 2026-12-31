@@ -182,7 +182,6 @@ For Amazon, request "Your Orders" under Account > Request Your Data, unzip it, a
 ```
 [[shop]]
 name = "Amazon"
-start = "2026-01-01"            # when your card files begin; default: the first Amazon charge
 cards = { "1111" = "2222" }     # the number Amazon shows = last 4 in the bank's file
 not_mine = ["3333"]             # someone else's card: listed, never counted
 
@@ -193,6 +192,11 @@ not_mine = ["3333"]             # someone else's card: listed, never counted
 name = "Pets"
 contains = ["CAT LITTER", "DOG "]
 ```
+
+Purchases from before an account's first charge there, or on a card you haven't uploaded, still
+count as spending. Their other side is the equity account `Amazon, paid outside uploaded
+accounts`, so your balances stay right. Upload older card files and they move to clearing.
+Months from before your card files have these purchases but not the rest of your spending.
 
 Amazon doesn't say how much of an order a gift card paid, so that is taken as what the card
 charge falls short. Refunds don't name the item, so they go to the item of that order with the
