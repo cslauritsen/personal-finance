@@ -9,6 +9,7 @@
 //! - Each transaction gets a stable id (`tid`) from its content: `FITID` within the account
 //!   for OFX, or account + date + amount + cleaned payee + its count among identical rows in
 //!   that file for CSV. Re-importing an overlapping download inserts nothing new.
+//!   If one file gives the same `FITID` to different amounts, they are kept apart.
 //! - After an import, each new transaction is compared with others in the same account:
 //!   same amount, dates within [`DUP_WINDOW_DAYS`], similar payee. Matches are written to
 //!   `dup_candidates` for a human to decide; nothing is hidden until `decisions.toml` says
@@ -19,7 +20,7 @@ use crate::profiles::Profiles;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Two rows this many days apart or closer can be flagged as one transaction.
@@ -695,6 +696,15 @@ impl DbRef<'_> {
         }
         let akey = account_key(&acct.key);
         let mut occurrences: HashMap<(String, i64, String), u32> = HashMap::new();
+        // Some banks give two transactions one id (a travel charge and the credit for it).
+        // Only a file that lists both shows that; the same id with another amount in a later
+        // file is a pending charge that settled, and stays one row.
+        let mut amounts: HashMap<&str, HashSet<i64>> = HashMap::new();
+        for t in &acct.transactions {
+            if let Some(f) = &t.fitid {
+                amounts.entry(f.trim()).or_default().insert(t.amount_cents);
+            }
+        }
         let (mut new, mut had) = (0, 0);
         let mut ids = Vec::new();
         let mut ins = self
@@ -708,7 +718,27 @@ impl DbRef<'_> {
         for t in &acct.transactions {
             let norm = model::normalize_payee(&t.payee);
             let key = match &t.fitid {
-                Some(f) if !f.trim().is_empty() => format!("o|{akey}|{}", f.trim()),
+                Some(f) if !f.trim().is_empty() => {
+                    let f = f.trim();
+                    let key = format!("o|{akey}|{f}");
+                    // The first one stored keeps the plain id; the others add their amount.
+                    let taken = amounts[f].len() > 1
+                        && self
+                            .conn
+                            .query_row(
+                                "SELECT amount_cents FROM txns WHERE tid = ?1",
+                                [short_hash(&key)],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?
+                            .is_some_and(|c| c != t.amount_cents);
+                    if taken {
+                        format!("{key}|{}", t.amount_cents)
+                    } else {
+                        key
+                    }
+                }
                 _ => {
                     let n = occurrences
                         .entry((t.date.clone(), t.amount_cents, norm.clone()))
@@ -964,6 +994,51 @@ mod tests {
         let s2 = add(&mut db, "f2", &b);
         assert_eq!((s1.new, s1.already_had), (2, 0));
         assert_eq!((s2.new, s2.already_had, s2.flagged), (1, 1, 0));
+    }
+
+    #[test]
+    fn one_id_for_two_transactions_keeps_both() {
+        let mut db = Db::open_in_memory();
+        let credit = || txn(Some("A1"), "2026-11-25", 10000, "HOTEL CREDIT", 10);
+        let charge = || txn(Some("A1"), "2026-11-25", -10499, "TRAVEL", 20);
+        let of = |v| file(Format::Ofx, "000123456789", "credit_card", v);
+        let first = db_tid(&mut db, "f1", &of(vec![credit(), charge()]), 10000);
+        // A later download, the other way round, adds nothing and moves no ids.
+        let s = add(&mut db, "f2", &of(vec![charge(), credit()]));
+        assert_eq!((s.new, s.already_had, s.flagged), (0, 2, 0));
+        // Neither does one that lists the same row twice.
+        let s = add(&mut db, "f3", &of(vec![charge(), charge(), credit()]));
+        assert_eq!((s.new, s.already_had), (0, 3));
+        let tids: Vec<(String, i64)> = {
+            let mut st = db
+                .conn
+                .prepare("SELECT tid, amount_cents FROM txns ORDER BY id")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(tids.len(), 2);
+        assert_eq!(tids[0], (first, 10000));
+        assert_eq!(tids[1].1, -10499);
+
+        // A pending charge that settles for more is still one transaction.
+        let tip = |c| of(vec![txn(Some("B1"), "2026-11-26", c, "CAFE", 10)]);
+        assert_eq!(add(&mut db, "f4", &tip(-2000)).new, 1);
+        assert_eq!(add(&mut db, "f5", &tip(-2400)).new, 0);
+    }
+
+    /// Imports a file with two new rows; returns the id of the one with this amount.
+    fn db_tid(db: &mut Db, sha: &str, f: &ParsedFile, cents: i64) -> String {
+        assert_eq!(add(db, sha, f).new, 2);
+        db.conn
+            .query_row(
+                "SELECT tid FROM txns WHERE amount_cents = ?1",
+                [cents],
+                |r| r.get(0),
+            )
+            .unwrap()
     }
 
     #[test]
