@@ -47,7 +47,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "list_transactions",
-            "description": "Transactions, newest first. Amounts are negative for money out. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
+            "description": "Transactions, newest first, with items and refunds from shops (Amazon) among them (kind shop_item, shop_refund). Amounts are negative for money out. Card charges in a category such as 'Amazon charges' are what those items cost: count one or the other, never both. Items marked not_counted are from before the ledger starts, or were paid with someone else's card, and are in no total. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
             "inputSchema": { "type": "object", "properties": with(json!({
                 "account": { "type": "string", "description": "Last 4 digits, or part of the bank or account name" },
                 "category": { "type": "string" },
@@ -64,7 +64,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "summarize",
-            "description": "Totals for a month or date range: money in, money out and transfers between your own accounts kept apart, grouped by category, payee or account. Says how many rows are still waiting on a duplicate decision.",
+            "description": "Totals for a month or date range, from the ledger: money in, money out and transfers between your own accounts kept apart, grouped by category, payee or account. Purchases at shops with an order export (Amazon) are counted by item, net of refunds, and their card charges are not counted again. With account set, it lists what went through that account instead, those shops' charges included. Says how many rows are still waiting on a duplicate decision.",
             "inputSchema": { "type": "object", "properties": with(json!({
                 "group_by": { "type": "string", "enum": ["category", "payee", "account"], "description": "Default category" },
                 "account": { "type": "string" },
@@ -79,6 +79,20 @@ pub fn definitions() -> Value {
                 "a": { "type": "string", "description": "YYYY-MM" },
                 "b": { "type": "string", "description": "YYYY-MM" }
             }, "required": ["a", "b"] },
+            "annotations": ro
+        },
+        {
+            "name": "ledger",
+            "description": "Double-entry trial balance up to a day: every asset, liability, clearing, equity, income and expense account. Positive is a debit (money you have, or spent); negative is a credit (money you owe, or earned). The total is always zero. A clearing account such as 'Amazon clearing' holds card charges not explained by items, or the reverse.",
+            "inputSchema": { "type": "object", "properties": {
+                "until": { "type": "string", "description": "Last day, YYYY-MM-DD (default: everything)" }
+            } },
+            "annotations": ro
+        },
+        {
+            "name": "shop_spending",
+            "description": "What was bought at shops with an order export (Amazon) by category, net of refunds, over any period in the export, including years before the ledger starts and orders paid with someone else's card.",
+            "inputSchema": { "type": "object", "properties": range.clone() },
             "annotations": ro
         },
         {
@@ -111,6 +125,8 @@ pub fn call(app: &App, name: &str, args: &Value) -> Result<Value, String> {
         "list_transactions" => list_transactions(c, args),
         "summarize" => summarize(c, args),
         "compare_months" => compare_months(c, args),
+        "ledger" => ledger(c, args),
+        "shop_spending" => shop_spending(c, args),
         "list_files" => list_files(app, args),
         "list_possible_duplicates" => list_dups(c, args),
         _ => Err(format!("unknown tool: {name}")),
@@ -424,6 +440,19 @@ fn coverage(c: &Connection, args: &Value) -> Result<Value, String> {
     Ok(json!({ "month": month, "through": stop, "accounts": out }))
 }
 
+/// Bank rows, Amazon items and refunds as one table. Items have no account, and ids below
+/// zero so they never meet a bank row's.
+const LINES: &str = "
+    SELECT id, tid, date, amount_cents, payee, memo, category, transfer, dup_of, account_id,
+           file_id, line, 'bank' AS kind, 1 AS in_ledger, NULL AS shop FROM txns
+    UNION ALL
+    SELECT -2 * id, 'item' || id, date, -amount_cents, product, 'Order ' || order_id, category, 0,
+           NULL, NULL, file_id, line, 'shop_item', in_ledger, shop FROM shop_items
+    UNION ALL
+    SELECT -2 * id - 1, 'refund' || id, date, amount_cents, 'Refund: ' || product,
+           'Order ' || order_id || ', ' || reason, category, 0,
+           NULL, NULL, file_id, line, 'shop_refund', in_ledger, shop FROM shop_refunds";
+
 fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
     let names = Names::load(c)?;
     let mut f = Filter::new();
@@ -486,7 +515,8 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
                 EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL),
                 oa.institution, oa.acct_type, oa.last4,
                 (SELECT label FROM txn_labels WHERE txn_id = t.id)
-         FROM txns t JOIN accounts a ON a.id = t.account_id JOIN files f ON f.id = t.file_id
+                , t.kind, t.in_ledger, t.shop || ' orders'
+         FROM ({LINES}) t LEFT JOIN accounts a ON a.id = t.account_id JOIN files f ON f.id = t.file_id
          LEFT JOIN transfer_pairs tp ON tp.txn_id = t.id
          LEFT JOIN txns o ON o.id = tp.other_id LEFT JOIN accounts oa ON oa.id = o.account_id
          WHERE {} ORDER BY t.date DESC, t.id DESC LIMIT {limit} OFFSET {offset}",
@@ -501,7 +531,10 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
                 "amount": format_cents(r.get(2)?),
                 "payee": r.get::<_, String>(3)?,
                 "category": r.get::<_, String>(5)?,
-                "account": names.label(&r.get::<_, String>(8)?, &r.get::<_, String>(9)?, &r.get::<_, String>(10)?),
+                "account": match r.get::<_, Option<String>>(8)? {
+                    Some(inst) => names.label(&inst, &r.get::<_, String>(9)?, &r.get::<_, String>(10)?),
+                    None => r.get::<_, String>(20)?,
+                },
                 "source": format!("{} line {}", r.get::<_, String>(11)?, r.get::<_, i64>(12)?),
             });
             if let Some(m) = r.get::<_, Option<String>>(4)? {
@@ -509,6 +542,13 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
             }
             if let Some(l) = r.get::<_, Option<String>>(17)? {
                 v["label"] = json!(l);
+            }
+            let kind: String = r.get(18)?;
+            if kind != "bank" {
+                v["kind"] = json!(kind);
+                if !r.get::<_, bool>(19)? {
+                    v["not_counted"] = json!(true);
+                }
             }
             if r.get::<_, i64>(6)? == 1 {
                 v["transfer"] = json!(true);
@@ -531,17 +571,41 @@ fn list_transactions(c: &Connection, args: &Value) -> Result<Value, String> {
     Ok(json!({ "count": rows.len(), "offset": offset, "transactions": rows }))
 }
 
+/// Income and expense postings, one line each, signed like bank amounts.
+const FLOWS: &str = "
+    SELECT p.date, p.account AS category, -p.amount_cents AS amount_cents, p.money_in,
+           p.txn_id, p.item_id, p.refund_id
+    FROM postings p WHERE p.kind IN ('income', 'expense')";
+
 fn summarize(c: &Connection, args: &Value) -> Result<Value, String> {
+    let one_account = s(args, "account").is_some();
     let mut f = Filter::new();
     f.range(args)?;
     f.account(args);
-    f.add("t.dup_of IS NULL", vec![]);
+    // Rows that count: ledger flows, or everything that went through one account.
+    let flows = if one_account {
+        "SELECT id AS txn_id, date, category, amount_cents, amount_cents > 0 AS money_in,
+                NULL AS item_id, NULL AS refund_id
+         FROM txns WHERE dup_of IS NULL AND transfer = 0"
+    } else {
+        FLOWS
+    };
+    let from = format!(
+        "({flows}) t LEFT JOIN txns b ON b.id = t.txn_id LEFT JOIN accounts a ON a.id = b.account_id"
+    );
     let group = match s(args, "group_by").unwrap_or("category") {
         "category" => "t.category",
-        "payee" => "coalesce((SELECT label FROM txn_labels WHERE txn_id = t.id), t.norm_payee)",
+        "payee" => {
+            "coalesce((SELECT label FROM txn_labels WHERE txn_id = t.txn_id), b.norm_payee,
+                      (SELECT product FROM shop_items WHERE id = t.item_id),
+                      (SELECT product FROM shop_refunds WHERE id = t.refund_id), '')"
+        }
         "account" => {
-            "coalesce((SELECT name || ' (' || a.last4 || ')' FROM account_names WHERE account_id = a.id),
-                      a.institution || ' ' || a.acct_type || ' ' || a.last4)"
+            "CASE WHEN a.id IS NULL THEN coalesce(
+                (SELECT shop FROM shop_items WHERE id = t.item_id),
+                (SELECT shop FROM shop_refunds WHERE id = t.refund_id)) || ' orders' ELSE
+             coalesce((SELECT name || ' (' || a.last4 || ')' FROM account_names WHERE account_id = a.id),
+                      a.institution || ' ' || a.acct_type || ' ' || a.last4) END"
         }
         other => {
             return Err(format!(
@@ -551,39 +615,34 @@ fn summarize(c: &Connection, args: &Value) -> Result<Value, String> {
     };
     let top = int(args, "top", 25, 500);
     let where_sql = f.where_sql();
-    let totals_sql = format!(
-        "SELECT
-            coalesce(SUM(CASE WHEN t.transfer = 0 AND t.amount_cents > 0 THEN t.amount_cents END), 0),
-            coalesce(SUM(CASE WHEN t.transfer = 0 AND t.amount_cents < 0 THEN t.amount_cents END), 0),
-            coalesce(SUM(CASE WHEN t.transfer = 1 AND t.amount_cents < 0 THEN t.amount_cents END), 0),
-            COUNT(*),
-            coalesce(SUM(EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL)), 0),
-            coalesce(SUM(t.category = 'Uncategorized' AND t.transfer = 0), 0)
-         FROM txns t JOIN accounts a ON a.id = t.account_id WHERE {where_sql}"
-    );
-    let (income, spending, transfers, count, flagged, uncategorized): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = c
-        .query_row(&totals_sql, params_from_iter(f.params.iter()), |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        })
+    let (income, spending, uncategorized): (i64, i64, i64) = c
+        .query_row(
+            &format!(
+                "SELECT coalesce(SUM(CASE WHEN t.money_in THEN t.amount_cents END), 0),
+                        coalesce(SUM(CASE WHEN NOT t.money_in THEN t.amount_cents END), 0),
+                        coalesce(SUM(t.category = 'Uncategorized'), 0)
+                 FROM {from} WHERE {where_sql}"
+            ),
+            params_from_iter(f.params.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .map_err(|e| e.to_string())?;
-    let side = |sign: &str| -> Result<Vec<Value>, String> {
+    let (transfers, count, flagged): (i64, i64, i64) = c
+        .query_row(
+            &format!(
+                "SELECT coalesce(SUM(CASE WHEN t.transfer = 1 AND t.amount_cents < 0 THEN t.amount_cents END), 0),
+                        COUNT(*),
+                        coalesce(SUM(EXISTS (SELECT 1 FROM dup_candidates d WHERE (d.a = t.id OR d.b = t.id) AND d.verdict IS NULL)), 0)
+                 FROM txns t JOIN accounts a ON a.id = t.account_id WHERE t.dup_of IS NULL AND {where_sql}"
+            ),
+            params_from_iter(f.params.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let side = |test: &str| -> Result<Vec<Value>, String> {
         let sql = format!(
-            "SELECT {group}, SUM(t.amount_cents), COUNT(*) FROM txns t JOIN accounts a ON a.id = t.account_id
-             WHERE {where_sql} AND t.transfer = 0 AND t.amount_cents {sign} 0
+            "SELECT {group}, SUM(t.amount_cents), COUNT(*) FROM {from}
+             WHERE {where_sql} AND {test}
              GROUP BY 1 ORDER BY ABS(SUM(t.amount_cents)) DESC LIMIT {top}"
         );
         let mut st = c.prepare(&sql).map_err(|e| e.to_string())?;
@@ -604,18 +663,76 @@ fn summarize(c: &Connection, args: &Value) -> Result<Value, String> {
         "transactions": count,
         "rows_waiting_on_duplicate_decision": flagged,
         "uncategorized_rows": uncategorized,
-        "spending_by_group": side("<")?,
-        "income_by_group": side(">")?,
+        "spending_by_group": side("NOT t.money_in")?,
+        "income_by_group": side("t.money_in")?,
     }))
+}
+
+fn ledger(c: &Connection, args: &Value) -> Result<Value, String> {
+    let until = s(args, "until").map(check_date).transpose()?;
+    let mut st = c
+        .prepare(
+            "SELECT kind, account, SUM(amount_cents), COUNT(*) FROM postings
+             WHERE ?1 IS NULL OR date <= ?1 GROUP BY 1, 2
+             ORDER BY CASE kind WHEN 'asset' THEN 0 WHEN 'liability' THEN 1 WHEN 'clearing' THEN 2
+                      WHEN 'equity' THEN 3 WHEN 'income' THEN 4 ELSE 5 END, ABS(SUM(amount_cents)) DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut total = 0;
+    let rows = st
+        .query_map([&until], |r| {
+            let cents: i64 = r.get(2)?;
+            total += cents;
+            Ok(
+                json!({ "kind": r.get::<_, String>(0)?, "account": r.get::<_, String>(1)?,
+                       "balance": format_cents(cents), "postings": r.get::<_, i64>(3)? }),
+            )
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "until": until, "total": format_cents(total), "accounts": rows }))
+}
+
+fn shop_spending(c: &Connection, args: &Value) -> Result<Value, String> {
+    let (since, until) = range(args)?;
+    let mut st = c
+        .prepare(
+            "SELECT category, SUM(cost), SUM(back), SUM(cost) - SUM(back), SUM(n) FROM (
+                 SELECT date, category, amount_cents AS cost, 0 AS back, 1 AS n FROM shop_items
+                 UNION ALL SELECT date, category, 0, amount_cents, 0 FROM shop_refunds)
+             WHERE (?1 IS NULL OR date >= ?1) AND (?2 IS NULL OR date <= ?2)
+             GROUP BY 1 ORDER BY 4 DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut total = 0;
+    let rows = st
+        .query_map([&since, &until], |r| {
+            let net: i64 = r.get(3)?;
+            total += net;
+            Ok(
+                json!({ "category": r.get::<_, String>(0)?, "bought": format_cents(r.get(1)?),
+                       "refunded": format_cents(r.get(2)?), "net": format_cents(net),
+                       "items": r.get::<_, i64>(4)? }),
+            )
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let first: Option<String> = c
+        .query_row("SELECT MIN(date) FROM shop_items", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok(
+        json!({ "since": since, "until": until, "first_item": first, "total": format_cents(total), "categories": rows }),
+    )
 }
 
 fn by_category(c: &Connection, month: &str) -> Result<Vec<(String, i64)>, String> {
     let (a, b) = month_bounds(month)?;
     let mut st = c
-        .prepare(
-            "SELECT category, SUM(amount_cents) FROM txns
-             WHERE date BETWEEN ?1 AND ?2 AND dup_of IS NULL AND transfer = 0 GROUP BY category",
-        )
+        .prepare(&format!(
+            "SELECT category, SUM(amount_cents) FROM ({FLOWS}) WHERE date BETWEEN ?1 AND ?2 GROUP BY category"
+        ))
         .map_err(|e| e.to_string())?;
     st.query_map([a, b], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| e.to_string())?
@@ -802,6 +919,7 @@ mod tests {
                  INSERT INTO txn_labels VALUES (3, 'Doorbell plan');",
             )
             .unwrap();
+        crate::ledger::rebuild(&db.conn, &Default::default()).unwrap();
         let ids = |args: Value| -> Vec<String> {
             list_transactions(&db.conn, &args).unwrap()["transactions"]
                 .as_array()

@@ -76,22 +76,24 @@ pub fn api(app: &App, name: &str, query: &str) -> Option<Result<Value, String>> 
         "transactions" => "list_transactions",
         "files" => "list_files",
         "duplicates" => "list_possible_duplicates",
+        "ledger" => "ledger",
+        "shops" => "shop_spending",
         _ => return None,
     };
     Some(tools::call(app, tool, &args))
 }
 
-/// Money in and out per month and category in whole cents, on the same terms as
-/// `summarize`: no duplicates and no transfers between own accounts.
+/// Money in and out per month and category in whole cents, from the ledger like
+/// `summarize`: no duplicates, no transfers between own accounts, shops by item.
 fn monthly(app: &App) -> Result<Value, String> {
     let c = &app.db.conn;
     let mut st = c
         .prepare(
-            "SELECT substr(date, 1, 7), category,
-                    SUM(CASE WHEN amount_cents > 0 THEN amount_cents ELSE 0 END),
-                    SUM(CASE WHEN amount_cents < 0 THEN amount_cents ELSE 0 END),
+            "SELECT substr(date, 1, 7), account,
+                    SUM(CASE WHEN money_in THEN -amount_cents ELSE 0 END),
+                    SUM(CASE WHEN money_in THEN 0 ELSE -amount_cents END),
                     COUNT(*)
-             FROM txns WHERE dup_of IS NULL AND transfer = 0 GROUP BY 1, 2 ORDER BY 1, 2",
+             FROM postings WHERE kind IN ('income', 'expense') GROUP BY 1, 2 ORDER BY 1, 2",
         )
         .map_err(|e| e.to_string())?;
     let rows = st
@@ -108,7 +110,7 @@ fn monthly(app: &App) -> Result<Value, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut st = c
-        .prepare("SELECT DISTINCT category FROM txns ORDER BY 1")
+        .prepare("SELECT category FROM txns UNION SELECT category FROM shop_items ORDER BY 1")
         .map_err(|e| e.to_string())?;
     let categories = st
         .query_map([], |r| r.get::<_, String>(0))

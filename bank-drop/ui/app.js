@@ -6,6 +6,8 @@ const VIEWS = {
   overview: ["Overview", overview],
   transactions: ["Transactions", transactions],
   compare: ["Compare months", compare],
+  ledger: ["Ledger", ledger],
+  shops: ["Shops", shops],
   duplicates: ["Duplicates", duplicates],
   files: ["Files", files],
 };
@@ -285,6 +287,7 @@ async function transactions(params) {
         t.transfer && (t.transfer_account
           ? h("a", { class: "tag hover:underline", title: "Show both sides", href: link("transactions", { transfer_id: t.id }) }, `transfer ${cents(t.amount) < 0 ? "to" : "from"} ${t.transfer_account}`)
           : h("span", { class: "tag" }, "transfer")),
+        t.not_counted && h("span", { class: "tag", title: "Bought before the ledger starts, or with someone else's card" }, "not in totals"),
         t.possible_duplicate && h("a", { class: "tag hover:underline", href: link("duplicates") }, "possible duplicate"),
         t.label && h("span", { class: "block text-xs text-muted" }, t.payee),
         t.memo && t.memo !== t.payee && h("span", { class: "block text-xs text-muted" }, t.memo)),
@@ -310,6 +313,44 @@ async function compare(params) {
     rows.length === 0 ? empty("No transactions in these months.") : table([["Category"], [monthName(a, "short"), 1], [monthName(b, "short"), 1], ["Change", 1]], rows.map((r) => h("tr", {},
       h("td", { class: "td" }, h("a", { class: "hover:underline", href: link("transactions", { month: b, category: r.c, transfers: "hide" }) }, r.c)),
       h("td", { class: "td num" }, money(r.a)), h("td", { class: "td num" }, money(r.b)), h("td", { class: "td num" }, signed(r.b - r.a)))))];
+}
+
+/* ---------- ledger and shops ---------- */
+
+const KINDS = {
+  asset: ["What you have", "Checking, savings and gift card balance."],
+  liability: ["What you owe", "Cards and loans. Negative is owed."],
+  clearing: ["Clearing", "Money on its way between two accounts. Zero means everything is explained."],
+  equity: ["Opening balances", "Where the accounts stood before the first row."],
+  income: ["Income", "Negative, because income is a credit."],
+  expense: ["Spending", "By category, net of refunds."],
+};
+
+async function ledger(params) {
+  const d = await api("ledger", { until: params.until });
+  const until = h("input", { class: "field", type: "date", "aria-label": "Up to", value: params.until || "", onchange: (e) => { location.hash = link("ledger", { until: e.target.value }); } });
+  return [heading("Ledger", h("span", { class: "text-sm text-muted" }, "up to"), until),
+    h("p", { class: "text-sm text-muted" }, `Every entry has two sides, so all accounts add up to zero. Now: ${money(cents(d.total))}.`),
+    d.accounts.length === 0 ? empty("Nothing in the ledger.") : h("div", { class: "grid items-start gap-4 md:grid-cols-2" }, Object.entries(KINDS).map(([kind, [title, note]]) => {
+      const list = d.accounts.filter((a) => a.kind === kind);
+      return list.length > 0 && h("div", { class: "card" },
+        h("div", { class: "flex items-baseline justify-between gap-3" }, h("h3", { class: "text-sm font-medium" }, title), h("span", { class: "text-2xl font-semibold" }, money(sum(list, (a) => cents(a.balance))))),
+        h("p", { class: "mb-2 text-xs text-muted" }, note),
+        h("ul", {}, list.map((a) => h("li", { class: "flex items-baseline justify-between gap-3 border-t border-line py-2 text-sm" },
+          h("span", {}, a.account), h("span", { class: "num" }, money(cents(a.balance)))))));
+    }))];
+}
+
+async function shops(params) {
+  const y = params.year;
+  const d = await api("shops", y ? { since: `${y}-01-01`, until: `${y}-12-31` } : {});
+  if (!d.first_item) return [heading("Shops"), empty("No shop orders yet. Upload Order History.csv from Amazon's data export.")];
+  const years = [["", "All years"]];
+  for (let n = new Date().getFullYear(); n >= Number(d.first_item.slice(0, 4)); n--) years.push([String(n), String(n)]);
+  return [heading("Shops", select("Year", years, y || "", (v) => { location.hash = link("shops", { year: v }); }), h("span", { class: "text-sm text-muted" }, `${money(cents(d.total))} net of refunds`)),
+    table([["Category"], ["Items", 1], ["Bought", 1], ["Refunded", 1], ["Net", 1]], d.categories.map((r) => h("tr", {},
+      h("td", { class: "td" }, h("a", { class: "hover:underline", href: link("transactions", { category: r.category }) }, r.category)),
+      h("td", { class: "td num" }, String(r.items)), h("td", { class: "td num" }, money(cents(r.bought))), h("td", { class: "td num" }, money(cents(r.refunded))), h("td", { class: "td num" }, money(cents(r.net))))))];
 }
 
 /* ---------- duplicates and files ---------- */

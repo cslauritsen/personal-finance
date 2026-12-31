@@ -43,3 +43,23 @@ category = "Subscriptions"         # optional, wins over [[category]]
 match = "1234"
 name = "Household checking"
 # institution = "Example Credit Union"   # only if two accounts share the last 4
+
+# Money between your own accounts is never spending, even if the other side isn't uploaded.
+[[category]]
+name = "Card payments"
+contains = ["CREDIT CRD AUTOPAY"]
+transfer = true
+
+# Itemize a shop's charges from its order export; see Shops in the README.
+[[shop]]
+name = "Amazon"
+start = "2026-01-01"               # when your card files begin
+cards = { "1111" = "2222" }        # the number Amazon shows = last 4 in the bank's file
+not_mine = ["3333"]                # someone else's card: listed, never counted
+
+[shop.departments]
+"Health and Beauty" = "Health"
+
+[[shop.item]]                      # by product name, wins over the department
+name = "Pets"
+contains = ["CAT LITTER"]

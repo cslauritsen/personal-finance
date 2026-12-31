@@ -74,6 +74,7 @@ Put the store on an encrypted volume; the service holds no encryption keys.
 
 ```
 raw/<institution>/<acct-last4>/<sha256-12>_<name>   export files, never edited
+raw/amazon/<kind>/<sha256-12>_<name>                Amazon's order, digital and refund files
 unknown/                                            CSVs no profile matched yet, QIF
 rejected/                                           other types, files that failed to parse
 pdf/                                                PDFs, only with BANK_DROP_KEEP_PDFS or no Papra folder
@@ -149,10 +150,61 @@ balances in files you already uploaded.
 Transfers between your own accounts (equal and opposite amounts, different accounts, within
 3 days) are marked and kept out of income and spending.
 
+## Ledger
+
+Every transaction becomes a double entry whose sides add up to zero. Checking and savings are
+assets, cards and loans are liabilities, and categories are income or spending. The ledger is
+worked out again after each import or settings change, so there is nothing in it to edit.
+
+- A transfer between your own accounts touches no category. For payments whose other side isn't
+  uploaded, set `transfer = true` on the `[[category]]`; they are then never spending.
+- Each account opens with the bank's reported balance less the rows up to that day.
+
+### Shops
+
+A card statement says only `AMAZON MKTPL`. A shop's own order export says what was bought, so
+its charges go to a clearing account and each shipment moves its cost on to its items'
+categories:
+
+| | From | To |
+| --- | --- | --- |
+| Card charge | Card | Amazon clearing |
+| Shipment | Amazon clearing | Kitchen, Apparel, ... (one split per item) |
+| Refund | Kitchen | Amazon clearing, or the gift card balance |
+
+`Amazon clearing` at zero means every charge is explained. Charges newer than the last export
+show as `Amazon, not itemized yet` until you upload the next one.
+
+For Amazon, request "Your Orders" under Account > Request Your Data, unzip it, and upload
+`Order History.csv`, `Digital Content Orders.csv`, `Refund Details.csv` and
+`Your Orders.Returns.1.csv`. They need no profile, only optional rules:
+
+```
+[[shop]]
+name = "Amazon"
+start = "2026-01-01"            # when your card files begin; default: the first Amazon charge
+cards = { "1111" = "2222" }     # the number Amazon shows = last 4 in the bank's file
+not_mine = ["3333"]             # someone else's card: listed, never counted
+
+[shop.departments]              # Amazon's name = your category
+"Health and Beauty" = "Health"
+
+[[shop.item]]                   # by product name, wins over the department
+name = "Pets"
+contains = ["CAT LITTER", "DOG "]
+```
+
+Amazon doesn't say how much of an order a gift card paid, so that is taken as what the card
+charge falls short. Refunds don't name the item, so they go to the item of that order with the
+matching price, or the nearest above it.
+
+Items and refunds are stored the same way for every shop. Another shop needs a reader for its
+files that returns `shop::Parsed` (see `amazon.rs`) and a `[[shop]]` with its `charges`.
+
 ## MCP tools
 
 `list_accounts`, `balance_history`, `coverage` (days covered and missing per account for a month),
-`list_transactions`, `summarize`, `compare_months`, `list_files`,
+`list_transactions`, `summarize`, `compare_months`, `ledger`, `shop_spending`, `list_files`,
 `list_possible_duplicates`. Prompts: `monthly_review`, `subscription_check`.
 
 ## Web page
