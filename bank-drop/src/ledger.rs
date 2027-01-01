@@ -6,6 +6,9 @@
 //!
 //! - A card charge from a shop goes to its clearing account (`Amazon clearing`), and each shipment moves
 //!   its cost from there to the categories of its items. What is left there is unexplained.
+//! - Where a shop gives whole receipts (Costco), each is matched to its own charge, which is then
+//!   split by item. A charge without a receipt keeps its category, and a receipt without a
+//!   charge isn't counted.
 //! - Purchases from before an account's file begins count as spending, against equity.
 //! - Part of an order can be paid from a gift card balance; see `gift_shares`.
 //! - A transfer between own accounts is one entry with no category.
@@ -237,6 +240,52 @@ fn gift_shares(ships: &[Amount], charges: &[Amount]) -> Vec<i64> {
     out
 }
 
+/// How long after the receipt's date the bank may date its charge.
+const RECEIPT_LAG_DAYS: i64 = 7;
+
+/// Receipts by the bank row that paid for them: the same amount within a few days, from the
+/// card on the receipt if there is a choice, then the closest date.
+fn match_receipts(
+    items: Vec<Item>,
+    rules: &ShopRules,
+    rows: &[Row],
+    last4: impl Fn(&Row) -> String,
+) -> HashMap<i64, Vec<Item>> {
+    let mut receipts: BTreeMap<(String, String), Vec<Item>> = BTreeMap::new();
+    for x in items {
+        receipts
+            .entry((x.date.clone(), x.order.clone()))
+            .or_default()
+            .push(x);
+    }
+    let mut out: HashMap<i64, Vec<Item>> = HashMap::new();
+    for ((date, _), split) in receipts {
+        let card = &split[0].card;
+        if rules.not_mine.iter().any(|n| n.trim() == card) {
+            continue;
+        }
+        let card = rules.cards.get(card).unwrap_or(card);
+        let total: i64 = split.iter().map(|x| x.cents).sum();
+        let day = day_number(&date).unwrap_or(0);
+        let hit = rows
+            .iter()
+            .filter(|r| {
+                total != 0
+                    && r.cents == -total
+                    && r.other.is_none()
+                    && !out.contains_key(&r.id)
+                    && rules.is_charge(&r.payee)
+            })
+            .map(|r| (r, day_number(&r.date).unwrap_or(0) - day))
+            .filter(|(_, gap)| (-1..=RECEIPT_LAG_DAYS).contains(gap))
+            .min_by_key(|(r, gap)| (last4(r) != card.trim(), gap.abs(), r.id));
+        if let Some((r, _)) = hit {
+            out.insert(r.id, split);
+        }
+    }
+    out
+}
+
 /// Rewrites `postings`, the items' categories, and the category of Amazon charges.
 pub fn rebuild(c: &Connection, profiles: &Profiles) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
@@ -288,8 +337,26 @@ pub fn rebuild(c: &Connection, profiles: &Profiles) -> Result<(), String> {
 
     let is_charge = |r: &Row, rules: &ShopRules| r.other.is_none() && rules.is_charge(&r.payee);
     let rules = profiles.shops();
+    let mut paid: HashMap<i64, (&str, Vec<Item>)> = HashMap::new();
+    for rules in rules.iter().filter(|r| r.by_receipt()) {
+        let items = load_items(c, rules)?;
+        for x in &items {
+            c.execute(
+                "UPDATE shop_items SET category = ?1, in_ledger = 0 WHERE id = ?2",
+                params![x.category, x.id],
+            )
+            .map_err(err)?;
+        }
+        let found = match_receipts(items, rules, &rows, |r| accounts[&r.account].2.clone());
+        paid.extend(
+            found
+                .into_iter()
+                .map(|(id, v)| (id, (rules.name.as_str(), v))),
+        );
+    }
     let shops: Vec<Shop> = rules
         .iter()
+        .filter(|r| !r.by_receipt())
         .map(|rules| {
             let items = load_items(c, rules)?;
             let last = items.iter().map(|x| x.date.as_str()).max();
@@ -378,6 +445,21 @@ pub fn rebuild(c: &Connection, profiles: &Profiles) -> Result<(), String> {
         }
         w.entry += 1;
         w.post(&r.date, name, kind, r.cents, src)?;
+        if let Some((shop, split)) = paid.get(&r.id) {
+            set_txn
+                .execute(params![charges_category(shop), r.id])
+                .map_err(err)?;
+            for x in split {
+                c.execute("UPDATE shop_items SET in_ledger = 1 WHERE id = ?1", [x.id])
+                    .map_err(err)?;
+                let src = Source {
+                    item: Some(x.id),
+                    ..Source::default()
+                };
+                w.post(&r.date, &x.category, "expense", x.cents, src)?;
+            }
+            continue;
+        }
         let shop = shops.iter().find(|s| is_charge(r, s.rules));
         let mut category = r.category.clone();
         if let Some(s) = shop {
@@ -649,6 +731,75 @@ fn post_shop(
 mod tests {
     use super::*;
     use crate::db::{Db, Decisions};
+
+    #[test]
+    fn each_receipt_splits_its_own_charge() {
+        use crate::costco::tests::receipt;
+        let mut db = Db::open_in_memory();
+        db.conn
+            .execute_batch(
+                "INSERT INTO files (id, sha256, name, kind, status, received_at)
+                     VALUES (1, 'x', 'f.qfx', 'ofx', 'parsed', '2026-01-31T00:00:00Z');
+                 INSERT INTO accounts (id, akey, institution, acct_type, last4)
+                     VALUES (1, 'k1', 'CU', 'checking', '1111'), (2, 'k2', 'Bank', 'credit_card', '2222');
+                 INSERT INTO txns (id, tid, account_id, date, amount_cents, payee, norm_payee, file_id, line, format)
+                     VALUES (1, 'a', 1, '2026-01-02', -1500, 'COSTCO WHSE #1', '', 1, 1, 'ofx'),
+                            (2, 'b', 2, '2026-01-03', -1500, 'COSTCO WHSE #1', '', 1, 2, 'ofx'),
+                            (3, 'c', 2, '2026-01-02', -900, 'COSTCO GAS #1', '', 1, 3, 'ofx'),
+                            (4, 'd', 2, '2026-01-09', 400, 'COSTCO WHSE #1', '', 1, 4, 'ofx');",
+            )
+            .unwrap();
+        let mine = serde_json::json!([
+            receipt(
+                "A",
+                "2026-01-02",
+                0.0,
+                15.0,
+                &[("RICE", 5.0, "N"), ("SOCKS", 10.0, "Y")]
+            ),
+            receipt("B", "2026-01-02", 0.0, 9.0, &[("PEARS", 9.0, "N")]),
+            receipt("C", "2026-01-08", 0.0, -4.0, &[("SOCKS", -4.0, "Y")]),
+        ]);
+        // Someone else's file, for days the first one covers too.
+        let theirs =
+            serde_json::json!([receipt("D", "2026-01-05", 0.0, 7.0, &[("NUTS", 7.0, "N")])]);
+        for v in [&mine, &theirs, &mine] {
+            let (parsed, _) = crate::costco::parse(v.to_string().as_bytes()).unwrap();
+            crate::shop::import(&mut db.conn, 1, "Costco", &parsed).unwrap();
+        }
+        let p: Profiles = toml::from_str(
+            "[[shop]]\nname = \"Costco\"\n[shop.departments]\n\"Costco, untaxed items\" = \"Groceries\"\n\
+             [[shop.item]]\nname = \"Clothing\"\ncontains = [\"SOCKS\"]\n",
+        )
+        .unwrap();
+        rebuild(&db.conn, &p).unwrap();
+        let n = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            n("SELECT COUNT(*) FROM shop_items"),
+            5,
+            "nothing twice, nothing lost"
+        );
+        let of = |a: &str| {
+            n(&format!(
+                "SELECT SUM(amount_cents) FROM postings WHERE account = '{a}'"
+            ))
+        };
+        assert_eq!(of("Groceries"), 500);
+        assert_eq!(of("Clothing"), 600, "the return is taken off");
+        // The card on the receipt wins over the closer date; gas and the other trip stay whole.
+        assert_eq!(
+            n("SELECT COUNT(*) FROM txns WHERE category = 'Costco charges' AND id IN (2, 4)"),
+            2
+        );
+        assert_eq!(of("Uncategorized"), 1500 + 900);
+        assert_eq!(n("SELECT COUNT(*) FROM shop_items WHERE in_ledger"), 3);
+        assert_eq!(
+            n(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM postings GROUP BY entry HAVING SUM(amount_cents) <> 0)"
+            ),
+            0
+        );
+    }
 
     #[test]
     fn gift_shares_are_what_the_charge_falls_short() {

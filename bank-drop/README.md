@@ -212,6 +212,32 @@ Amazon doesn't say how much of an order a gift card paid, so that is taken as wh
 charge falls short. Refunds don't name the item, so they go to the item of that order with the
 matching price, or the nearest above it.
 
+#### Costco
+
+Costco has no export, but the browser extension
+[Costco Receipt Downloader](https://github.com/harrykhh/Costco-Receipt-Downloader) saves your
+warehouse receipts as JSON, which you upload as it is. The file has your membership number in it.
+
+Each receipt is matched to the charge of the same amount, up to 7 days later, and that charge is
+split by item, with savings taken off and sales tax added. There is no clearing account: a charge
+without a receipt keeps its own category, and a receipt without a charge isn't counted. Each
+membership has its own receipts, so upload one file per person; they add to each other.
+
+Receipts have no departments, but they say what was taxed. Where food isn't, that sorts most of it:
+
+```
+[[shop]]
+name = "Costco"
+
+[shop.departments]
+"Costco, untaxed items" = "Groceries"
+"Costco, taxed items" = "General shopping"
+
+[[shop.item]]
+name = "Pets"
+contains = ["DOG FOOD"]
+```
+
 Items and refunds are stored the same way for every shop. Another shop needs a reader for its
 files that returns `shop::Parsed` (see `amazon.rs`) and a `[[shop]]` with its `charges`.
 

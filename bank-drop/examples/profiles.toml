@@ -62,3 +62,15 @@ not_mine = ["3333"]                # someone else's card: listed, never counted
 [[shop.item]]                      # by product name, wins over the department
 name = "Pets"
 contains = ["CAT LITTER"]
+
+# Costco receipts say what was taxed. Where food isn't, that sorts most items.
+[[shop]]
+name = "Costco"
+
+[shop.departments]
+"Costco, untaxed items" = "Groceries"
+"Costco, taxed items" = "General shopping"
+
+[[shop.item]]
+name = "Pets"
+contains = ["DOG FOOD"]

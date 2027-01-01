@@ -5,6 +5,7 @@
 //! ```text
 //! raw/<institution>/<acct-last4>/<sha256-12>_<name>   export files, never edited
 //! raw/amazon/<kind>/<sha256-12>_<name>                Amazon's order, digital and refund files
+//! raw/costco/receipts/<sha256-12>_<name>             Costco receipts
 //! unknown/<sha256-12>_<name>                          exports no CSV profile matched yet, QIF
 //! rejected/<sha256-12>_<name>                         other types, and exports that failed to parse
 //! pdf/<sha256-12>_<name>                              PDFs, only with --keep-pdfs or no Papra folder
@@ -16,7 +17,7 @@
 use crate::db::{self, Db, Decisions, ImportStats};
 use crate::model::ParsedFile;
 use crate::profiles::Profiles;
-use crate::{amazon, csvparse, multipart, ofx, shop};
+use crate::{amazon, costco, csvparse, multipart, ofx, shop};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ enum Kind {
     Pdf,
     Ofx,
     Csv,
+    Json,
     Qif,
     Other,
 }
@@ -83,6 +85,7 @@ fn classify(name: &str, data: &[u8]) -> Kind {
         "ofx" | "qfx" | "qbo" => Kind::Ofx,
         "qif" => Kind::Qif,
         "csv" => Kind::Csv,
+        "json" => Kind::Json,
         _ if ofx::looks_like_ofx(data) => Kind::Ofx,
         _ => Kind::Other,
     }
@@ -219,8 +222,11 @@ impl App {
                 let profile =
                     csvparse::match_profile(data, &name, &self.profiles.csv, hint).cloned();
                 match profile {
-                    None if amazon::detect(data).is_some() => {
-                        self.receive_amazon(&name, &stored, &sha, data, &received_at)
+                    None if let Some(kind) = amazon::detect(data) => {
+                        let parsed = amazon::parse(data, kind).map(|p| (p, Vec::new()));
+                        let dir = format!("amazon/{}", kind.dir());
+                        let place = (amazon::SHOP, dir.as_str(), "csv");
+                        self.receive_shop(&name, &stored, &sha, data, &received_at, place, parsed)
                     }
                     None => self.park(
                         &name,
@@ -257,6 +263,11 @@ impl App {
                     },
                 }
             }
+            Kind::Json if costco::detect(data) => {
+                let place = (costco::SHOP, "costco/receipts", "json");
+                let parsed = costco::parse(data);
+                self.receive_shop(&name, &stored, &sha, data, &received_at, place, parsed)
+            }
             Kind::Qif => self.park(
                 &name,
                 &stored,
@@ -268,7 +279,7 @@ impl App {
                 "unknown",
                 "QIF is kept but not parsed yet; QFX or CSV from the same bank works better",
             ),
-            Kind::Other => self.park(
+            Kind::Json | Kind::Other => self.park(
                 &name,
                 &stored,
                 &sha,
@@ -277,39 +288,47 @@ impl App {
                 "other",
                 "rejected",
                 "rejected",
-                "not a type I take (PDF, QFX, OFX, QBO, CSV, QIF)",
+                "not a type I take (PDF, QFX, OFX, QBO, CSV, QIF, or Costco receipts in JSON)",
             ),
         }
     }
 
-    fn receive_amazon(
+    /// Stores a shop's file; `dir` is its place under `raw`.
+    #[allow(clippy::too_many_arguments)]
+    fn receive_shop(
         &mut self,
         name: &str,
         stored: &str,
         sha: &str,
         data: &[u8],
         at: &str,
+        (shop, dir, file_kind): (&str, &str, &str),
+        parsed: Result<(shop::Parsed, Vec<String>), String>,
     ) -> Result<String, String> {
-        let kind = amazon::detect(data).ok_or("not an Amazon export")?;
-        let parsed = match amazon::parse(data, kind) {
+        let (parsed, notes) = match parsed {
             Ok(p) => p,
             Err(e) => {
-                return self.park(name, stored, sha, data, at, "csv", "rejected", "error", &e);
+                return self.park(
+                    name, stored, sha, data, at, file_kind, "rejected", "error", &e,
+                );
             }
         };
-        let dir = self.cfg.root.join("raw/amazon").join(kind.dir());
-        let p = free_path(&dir, stored);
+        let p = free_path(&self.cfg.root.join("raw").join(dir), stored);
         write_atomic(&p, data)?;
         let rel = self.rel(&p);
+        let notes = notes.join("; ");
+        let detail = (!notes.is_empty()).then_some(notes.as_str());
         let file_id = self
             .db
-            .add_file(sha, name, Some(&rel), "csv", "parsed", None, at)?;
-        let (n, first, last) = shop::import(&mut self.db.conn, file_id, amazon::SHOP, &parsed)?;
+            .add_file(sha, name, Some(&rel), file_kind, "parsed", detail, at)?;
+        let (n, first, last) = shop::import(&mut self.db.conn, file_id, shop, &parsed)?;
         self.reload(true)?;
-        Ok(format!(
-            "{name}: Amazon {}, {first} to {last}: {n} rows",
-            kind.dir()
-        ))
+        let what = dir.rsplit('/').next().unwrap_or(dir);
+        let mut line = format!("{name}: {shop} {what}, {first} to {last}: {n} rows");
+        if let Some(d) = detail {
+            line += &format!(" ({d})");
+        }
+        Ok(line)
     }
 
     fn receive_pdf(

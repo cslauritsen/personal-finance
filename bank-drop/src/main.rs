@@ -10,6 +10,7 @@
 //! ```
 
 mod amazon;
+mod costco;
 mod csvparse;
 mod db;
 mod http;

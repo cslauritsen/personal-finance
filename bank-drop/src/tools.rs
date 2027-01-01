@@ -47,7 +47,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "list_transactions",
-            "description": "Transactions, newest first, with items and refunds from shops (Amazon) among them (kind shop_item, shop_refund). Amounts are negative for money out. Card charges in a category such as 'Amazon charges' are what those items cost: count one or the other, never both. Items marked not_counted were paid with someone else's card and are in no total. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
+            "description": "Transactions, newest first, with items and refunds from shops (Amazon, Costco) among them (kind shop_item, shop_refund). Amounts are negative for money out. Card charges in a category such as 'Amazon charges' are what those items cost: count one or the other, never both. Items marked not_counted were paid with someone else's card, or match no charge, and are in no total. Rows that decisions.toml marks as duplicates are left out unless include_duplicates is true.",
             "inputSchema": { "type": "object", "properties": with(json!({
                 "account": { "type": "string", "description": "Last 4 digits, or part of the bank or account name" },
                 "category": { "type": "string" },
@@ -64,7 +64,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "summarize",
-            "description": "Totals for a month or date range, from the ledger: money in, money out and transfers between your own accounts kept apart, grouped by category, payee or account. Purchases at shops with an order export (Amazon) are counted by item, net of refunds, and their card charges are not counted again. With account set, it lists what went through that account instead, those shops' charges included. Says how many rows are still waiting on a duplicate decision.",
+            "description": "Totals for a month or date range, from the ledger: money in, money out and transfers between your own accounts kept apart, grouped by category, payee or account. Purchases at shops with an order export or receipts (Amazon, Costco) are counted by item, net of refunds, and their card charges are not counted again. With account set, it lists what went through that account instead, those shops' charges included. Says how many rows are still waiting on a duplicate decision.",
             "inputSchema": { "type": "object", "properties": with(json!({
                 "group_by": { "type": "string", "enum": ["category", "payee", "account"], "description": "Default category" },
                 "account": { "type": "string" },
@@ -104,7 +104,7 @@ pub fn definitions() -> Value {
         },
         {
             "name": "shop_spending",
-            "description": "What was bought at shops with an order export (Amazon) by category, net of refunds, over any period in the export, including orders paid with someone else's card.",
+            "description": "What was bought at shops with an order export or receipts (Amazon, Costco) by category, net of refunds, over any period in the export, including orders paid with someone else's card.",
             "inputSchema": { "type": "object", "properties": range.clone() },
             "annotations": ro
         },

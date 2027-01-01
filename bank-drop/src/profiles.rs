@@ -86,10 +86,16 @@ pub struct ShopRules {
 }
 
 impl ShopRules {
-    /// Amazon's payees are known; other shops name theirs in `charges`.
-    fn amazon() -> Self {
+    /// Whether each receipt is matched to its own charge. Otherwise the shop's export is taken
+    /// to explain every charge in the days it covers.
+    pub fn by_receipt(&self) -> bool {
+        self.name == crate::costco::SHOP
+    }
+
+    /// The payees of shops with a reader are known; others name theirs in `charges`.
+    fn known(name: &str) -> Self {
         ShopRules {
-            name: crate::amazon::SHOP.into(),
+            name: name.into(),
             ..Default::default()
         }
         .with_defaults()
@@ -104,6 +110,10 @@ impl ShopRules {
             if self.not_charges.is_empty() {
                 self.not_charges = v(&["AMAZON WEB SERVICES"]);
             }
+        }
+        // Not its gas stations, which print no receipt here.
+        if self.name == crate::costco::SHOP && self.charges.is_empty() {
+            self.charges = vec!["COSTCO WHSE".into()];
         }
         self
     }
@@ -302,7 +312,7 @@ impl Profiles {
         Ok(p)
     }
 
-    /// Rules for every shop; Amazon works without any.
+    /// Rules for every shop; those with a reader work without any.
     pub fn shops(&self) -> Vec<ShopRules> {
         let mut v: Vec<ShopRules> = self
             .shop
@@ -310,8 +320,10 @@ impl Profiles {
             .cloned()
             .map(ShopRules::with_defaults)
             .collect();
-        if !v.iter().any(|r| r.name == crate::amazon::SHOP) {
-            v.push(ShopRules::amazon());
+        for name in [crate::amazon::SHOP, crate::costco::SHOP] {
+            if !v.iter().any(|r| r.name == name) {
+                v.push(ShopRules::known(name));
+            }
         }
         v
     }
@@ -454,11 +466,16 @@ mod tests {
         let p: Profiles = toml::from_str(include_str!("../examples/profiles.toml")).unwrap();
         assert!(p.is_transfer_category("Card payments"));
         let shops = p.shops();
-        assert_eq!(shops.len(), 1);
+        assert_eq!(shops.len(), 2);
         assert!(shops[0].is_charge("AMAZON MKTPL*X"));
         assert!(!shops[0].is_charge("AMAZON WEB SERVICES"));
         assert_eq!(shops[0].category_for("Cat litter 40 lb", "Misc."), "Pets");
         assert_eq!(shops[0].category_for("Soap", "Health and Beauty"), "Health");
         assert_eq!(shops[0].category_for("Thing", ""), "Amazon, other");
+        assert!(shops[1].by_receipt() && shops[1].is_charge("COSTCO WHSE #1"));
+        assert!(!shops[1].is_charge("COSTCO GAS #1"));
+        let costco = |product: &str| shops[1].category_for(product, crate::costco::UNTAXED);
+        assert_eq!(costco("RICE"), "Groceries");
+        assert_eq!(costco("KS DOG FOOD"), "Pets");
     }
 }
