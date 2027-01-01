@@ -475,20 +475,31 @@ impl Db {
             }
 
             // Transfers between your own accounts: equal and opposite amounts, different
-            // accounts, a few days apart. Greedy, closest dates first.
+            // accounts, a few days apart. Greedy: rows that name each other's account first
+            // ("To Share 0007"), then closest dates.
             tx.execute_batch("UPDATE txns SET transfer = 0; DELETE FROM transfer_pairs;")
                 .map_err(|e| e.to_string())?;
-            let rows: Vec<(i64, i64, String, i64)> = {
+            let rows: Vec<TransferRow> = {
                 let mut st = tx
                     .prepare(
-                        "SELECT id, account_id, date, amount_cents FROM txns
-                         WHERE dup_of IS NULL AND amount_cents <> 0 ORDER BY date, id",
+                        "SELECT t.id, t.account_id, t.date, t.amount_cents, t.payee, a.last4
+                         FROM txns t JOIN accounts a ON a.id = t.account_id
+                         WHERE t.dup_of IS NULL AND t.amount_cents <> 0 ORDER BY t.date, t.id",
                     )
                     .map_err(|e| e.to_string())?;
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .map_err(|e| e.to_string())?
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?
+                st.query_map([], |r| {
+                    Ok(TransferRow {
+                        id: r.get(0)?,
+                        account: r.get(1)?,
+                        date: r.get(2)?,
+                        cents: r.get(3)?,
+                        payee: r.get(4)?,
+                        last4: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
             };
             let pairs = pair_transfers(&rows);
             let mut up = tx
@@ -560,45 +571,65 @@ fn lookup_public(conn: &Connection, public: &str) -> Result<Option<i64>, String>
         .map_err(|e| e.to_string())
 }
 
-/// Pairs (id, account, date, amount) rows into transfers.
-fn pair_transfers(rows: &[(i64, i64, String, i64)]) -> Vec<(i64, i64)> {
+struct TransferRow {
+    id: i64,
+    account: i64,
+    date: String,
+    cents: i64,
+    payee: String,
+    last4: String,
+}
+
+impl TransferRow {
+    /// Whether the payee has the other account's last 4 as a word of its own.
+    fn names(&self, other: &TransferRow) -> bool {
+        self.payee
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| !w.is_empty() && w == other.last4)
+    }
+}
+
+/// Pairs rows into transfers.
+fn pair_transfers(rows: &[TransferRow]) -> Vec<(i64, i64)> {
     let mut by_amount: HashMap<i64, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        by_amount.entry(r.3).or_default().push(i);
+        by_amount.entry(r.cents).or_default().push(i);
     }
-    let mut candidates: Vec<(i64, usize, usize)> = Vec::new();
+    // (names missing, days apart, row, row): the smallest is the best match.
+    let mut candidates: Vec<(u8, i64, usize, usize)> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
-        if r.3 >= 0 {
+        if r.cents >= 0 {
             continue;
         }
-        let Some(others) = by_amount.get(&-r.3) else {
+        let Some(others) = by_amount.get(&-r.cents) else {
             continue;
         };
-        let Some(di) = model::day_number(&r.2) else {
+        let Some(di) = model::day_number(&r.date) else {
             continue;
         };
         for &j in others {
             let o = &rows[j];
-            if o.1 == r.1 {
+            if o.account == r.account {
                 continue;
             }
-            let Some(dj) = model::day_number(&o.2) else {
+            let Some(dj) = model::day_number(&o.date) else {
                 continue;
             };
             let gap = (dj - di).abs();
             if gap <= TRANSFER_WINDOW_DAYS {
-                candidates.push((gap, i, j));
+                let unnamed = u8::from(!r.names(o)) + u8::from(!o.names(r));
+                candidates.push((unnamed, gap, i, j));
             }
         }
     }
     candidates.sort();
     let mut used = vec![false; rows.len()];
     let mut out = Vec::new();
-    for (_, i, j) in candidates {
+    for (_, _, i, j) in candidates {
         if !used[i] && !used[j] {
             used[i] = true;
             used[j] = true;
-            out.push((rows[i].0, rows[j].0));
+            out.push((rows[i].id, rows[j].id));
         }
     }
     out
@@ -1039,6 +1070,29 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn transfers_follow_the_account_they_name() {
+        // Savings to reserve to checking, then the bill: one amount, five rows.
+        let row = |id, account: i64, date: &str, cents, payee: &str| TransferRow {
+            id,
+            account,
+            date: date.into(),
+            cents,
+            payee: payee.into(),
+            last4: format!("000{account}"),
+        };
+        let rows = [
+            row(1, 2, "2026-02-07", -900, "To Share 0003 tax"),
+            row(2, 1, "2026-02-07", 900, "From Share 0003"),
+            row(3, 3, "2026-02-07", -900, "To Share 0001"),
+            row(4, 3, "2026-02-07", 900, "Transfer from Half"),
+            row(5, 1, "2026-02-09", -900, "Payment to County"),
+        ];
+        let mut got = pair_transfers(&rows);
+        got.sort();
+        assert_eq!(got, [(1, 4), (3, 2)], "the bill is not a transfer");
     }
 
     #[test]
