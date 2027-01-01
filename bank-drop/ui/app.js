@@ -98,7 +98,7 @@ const empty = (text) => h("p", { class: "text-sm text-muted" }, text);
 function table(heads, rows) {
   return h("div", { class: "card overflow-x-auto p-0" },
     h("table", { class: "w-full text-sm" },
-      h("thead", {}, h("tr", {}, heads.map(([t, num]) => h("th", { class: "th" + (num ? " num" : ""), scope: "col" }, t)))),
+      h("thead", {}, h("tr", {}, heads.map(([t, num, extra]) => h("th", { class: "th" + (num ? " num" : "") + (extra ? ` ${extra}` : ""), scope: "col" }, t)))),
       h("tbody", {}, rows)));
 }
 
@@ -329,6 +329,7 @@ const KINDS = {
 };
 
 async function ledger(params) {
+  if (params.account) return ledgerAccount(params);
   const d = await api("ledger", { until: params.until });
   const until = h("input", { class: "field", type: "date", "aria-label": "Up to", value: params.until || "", onchange: (e) => { location.hash = link("ledger", { until: e.target.value }); } });
   return [heading("Ledger", h("span", { class: "text-sm text-muted" }, "up to"), until),
@@ -339,8 +340,73 @@ async function ledger(params) {
         h("div", { class: "flex items-baseline justify-between gap-3" }, h("h3", { class: "text-sm font-medium" }, title), h("span", { class: "text-2xl font-semibold" }, money(sum(list, (a) => cents(a.balance))))),
         h("p", { class: "mb-2 text-xs text-muted" }, note),
         h("ul", {}, list.map((a) => h("li", { class: "flex items-baseline justify-between gap-3 border-t border-line py-2 text-sm" },
-          h("span", {}, a.account), h("span", { class: "num" }, money(cents(a.balance)))))));
+          h("a", { class: "min-w-0 break-words hover:underline", href: link("ledger", { account: a.account, kind: a.kind, until: params.until }) }, a.account),
+          h("span", { class: "num" }, money(cents(a.balance)))))));
     }))];
+}
+
+/** One ledger account: its entries, each opening to show all its sides. */
+async function ledgerAccount(params) {
+  const offset = Math.max(0, parseInt(params.offset, 10) || 0);
+  const { account, kind, until, month } = params;
+  const d = await api("ledger_entries", { account, kind, until, month, limit: PAGE_SIZE + 1, offset });
+  const go = (change) => { location.hash = link("ledger", { ...params, offset: "", ...change }); };
+  const more = d.entries.length > PAGE_SIZE;
+  const rows = d.entries.slice(0, PAGE_SIZE);
+  const months = [["", "All months"], ...d.months.map((m) => [m.month, `${monthName(m.month)}: ${signed(cents(m.change))}`])];
+  const title = KINDS[kind] ? KINDS[kind][0] : "Ledger account";
+  const pager = (offset > 0 || more) && h("div", { class: "flex items-center gap-3 text-sm" },
+    h("button", { class: "btn", type: "button", disabled: offset === 0, onclick: () => go({ offset: Math.max(0, offset - PAGE_SIZE) }) }, "Newer"),
+    h("button", { class: "btn", type: "button", disabled: !more, onclick: () => go({ offset: offset + PAGE_SIZE }) }, "Older"),
+    rows.length > 0 && h("span", { class: "text-muted" }, `${offset + 1} to ${offset + rows.length}${more ? "" : ", the last ones"}`));
+  return [
+    h("a", { class: "text-sm text-muted hover:underline", href: link("ledger", { until }) }, "← All accounts"),
+    heading(account, h("span", { class: "text-2xl font-semibold" }, money(cents(d.balance))), select("Month", months, month || "", (v) => go({ month: v }))),
+    h("p", { class: "text-sm text-muted" }, `${title}${until ? `, up to ${until}` : ""}. Click an entry to see all its sides.`),
+    rows.length === 0 ? empty("No entries.") : table([["Date"], ["Entry"], ["Other side", 0, "max-sm:hidden"], ["Amount", 1], ["Balance", 1]], rows.flatMap((e) => entryRows(e, until))),
+    pager];
+}
+
+function entryRows(e, until) {
+  const me = e.sides.find((s) => s.this);
+  const others = [...new Set(e.sides.filter((s) => s.account !== me.account || s.kind !== me.kind).map((s) => s.account))];
+  const mark = h("span", { class: "mr-2 inline-block text-muted", "aria-hidden": "true" }, "▸");
+  const button = h("button", { class: "cursor-pointer text-left", type: "button", "aria-expanded": "false" }, mark, e.description);
+  let detail = null;
+  const toggle = () => {
+    // Selecting text to copy it is not a click on the row.
+    if (String(getSelection())) return;
+    if (!detail) {
+      detail = h("tr", {}, h("td", { class: "bg-page px-3 py-2", colspan: "5" }, entrySides(e, until)));
+      detail.hidden = true;
+      row.after(detail);
+    }
+    detail.hidden = !detail.hidden;
+    button.setAttribute("aria-expanded", String(!detail.hidden));
+    mark.textContent = detail.hidden ? "▸" : "▾";
+  };
+  const row = h("tr", { class: "cursor-pointer hover:bg-page", onclick: toggle },
+    h("td", { class: "td whitespace-nowrap" }, e.date),
+    h("td", { class: "td min-w-36" }, button),
+    h("td", { class: "td text-muted max-sm:hidden" }, others.length > 2 ? `${others.length} accounts` : others.join(", ")),
+    h("td", { class: "td num" }, signed(cents(e.amount))),
+    h("td", { class: "td num" }, money(cents(e.balance))));
+  return [row];
+}
+
+/** Every side of one entry, with where each came from. */
+function entrySides(e, until) {
+  return h("ul", {}, e.sides.map((s) => {
+    const notes = [s.date && s.date !== e.date && s.date, s.payee, s.memo && s.memo !== s.payee && s.memo !== s.description && s.memo,
+      s.order && `Order ${s.order}`, s.reason, s.source].filter(Boolean);
+    return h("li", { class: "flex items-baseline justify-between gap-3 py-1.5 text-sm" },
+      h("div", { class: "min-w-0 break-words" },
+        s.this ? h("span", { class: "font-medium" }, s.account)
+          : h("a", { class: "font-medium underline underline-offset-4", href: link("ledger", { account: s.account, kind: s.kind, until }) }, s.account),
+        h("span", { class: "block" }, s.description),
+        notes.length > 0 && h("span", { class: "block text-xs text-muted" }, notes.join(" · "))),
+      h("span", { class: "num" }, signed(cents(s.amount))));
+  }));
 }
 
 async function shops(params) {

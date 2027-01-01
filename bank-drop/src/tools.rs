@@ -90,6 +90,19 @@ pub fn definitions() -> Value {
             "annotations": ro
         },
         {
+            "name": "ledger_entries",
+            "description": "What makes up one ledger account's balance: its entries, newest first, each with the running balance and every side of the entry (sides add up to zero), plus the change per month. Signs are as in ledger: positive is a debit.",
+            "inputSchema": { "type": "object", "properties": {
+                "account": { "type": "string", "description": "Exact account name from ledger, e.g. 'Groceries' or 'Amazon clearing'" },
+                "kind": { "type": "string", "description": "Kind from ledger; needed only when two accounts share a name, such as Uncategorized income and expense" },
+                "month": { "type": "string", "description": "Only entries in this month, YYYY-MM" },
+                "until": { "type": "string", "description": "Last day, YYYY-MM-DD (default: everything)" },
+                "limit": { "type": "integer", "description": "Default 100, max 1000" },
+                "offset": { "type": "integer" }
+            }, "required": ["account"] },
+            "annotations": ro
+        },
+        {
             "name": "shop_spending",
             "description": "What was bought at shops with an order export (Amazon) by category, net of refunds, over any period in the export, including orders paid with someone else's card.",
             "inputSchema": { "type": "object", "properties": range.clone() },
@@ -126,6 +139,7 @@ pub fn call(app: &App, name: &str, args: &Value) -> Result<Value, String> {
         "summarize" => summarize(c, args),
         "compare_months" => compare_months(c, args),
         "ledger" => ledger(c, args),
+        "ledger_entries" => ledger_entries(c, args),
         "shop_spending" => shop_spending(c, args),
         "list_files" => list_files(app, args),
         "list_possible_duplicates" => list_dups(c, args),
@@ -694,6 +708,144 @@ fn ledger(c: &Connection, args: &Value) -> Result<Value, String> {
     Ok(json!({ "until": until, "total": format_cents(total), "accounts": rows }))
 }
 
+fn ledger_entries(c: &Connection, args: &Value) -> Result<Value, String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    let account = s(args, "account").ok_or("account is required")?;
+    let kind = s(args, "kind");
+    let until = s(args, "until").map(check_date).transpose()?;
+    let month = s(args, "month");
+    if let Some(m) = month {
+        month_bounds(m)?;
+    }
+    let limit = int(args, "limit", 100, 1000);
+    let offset = int(args, "offset", 0, i64::MAX);
+
+    let mut st = c
+        .prepare(
+            "SELECT substr(date, 1, 7), SUM(amount_cents), COUNT(*) FROM postings
+             WHERE account = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR date <= ?3)
+             GROUP BY 1 ORDER BY 1 DESC",
+        )
+        .map_err(err)?;
+    let mut balance = 0;
+    let months = st
+        .query_map(rusqlite::params![account, kind, until], |r| {
+            let cents: i64 = r.get(1)?;
+            balance += cents;
+            Ok(
+                json!({ "month": r.get::<_, String>(0)?, "change": format_cents(cents),
+                       "postings": r.get::<_, i64>(2)? }),
+            )
+        })
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+
+    // The running balance counts every posting, whichever month is shown.
+    let mut st = c
+        .prepare(
+            "SELECT id, entry, date, amount_cents, balance FROM (
+                 SELECT id, entry, date, amount_cents,
+                        SUM(amount_cents) OVER (ORDER BY date, id ROWS UNBOUNDED PRECEDING) AS balance
+                 FROM postings
+                 WHERE account = ?1 AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR date <= ?3))
+             WHERE ?4 IS NULL OR substr(date, 1, 7) = ?4
+             ORDER BY date DESC, id DESC LIMIT ?5 OFFSET ?6",
+        )
+        .map_err(err)?;
+    let found: Vec<(i64, i64, String, i64, i64)> = st
+        .query_map(
+            rusqlite::params![account, kind, until, month, limit, offset],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)?;
+
+    // A side with no row of its own is a whole shipment or refund, or an opening balance.
+    let mut st = c
+        .prepare(
+            "SELECT p.id, p.account, p.kind, p.amount_cents,
+                    COALESCE((SELECT label FROM txn_labels WHERE txn_id = t.id), t.payee, i.product,
+                             'Refund: ' || COALESCE(NULLIF(b.product, ''), 'order ' || b.order_id)),
+                    COALESCE(t.date, i.date, b.date), t.payee, t.memo,
+                    COALESCE(i.order_id, b.order_id), b.reason, f.name, COALESCE(t.line, i.line, b.line)
+             FROM postings p
+             LEFT JOIN txns t ON t.id = p.txn_id
+             LEFT JOIN shop_items i ON i.id = p.item_id
+             LEFT JOIN shop_refunds b ON b.id = p.refund_id
+             LEFT JOIN files f ON f.id = COALESCE(t.file_id, i.file_id, b.file_id)
+             WHERE p.entry = ?1 ORDER BY p.id",
+        )
+        .map_err(err)?;
+    let mut entries = Vec::new();
+    for (id, entry, date, cents, running) in found {
+        let mut order: Option<String> = None;
+        let mut refund = false;
+        let mut sides = st
+            .query_map([entry], |r| {
+                let mut v = json!({
+                    "account": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "amount": format_cents(r.get(3)?),
+                });
+                if r.get::<_, i64>(0)? == id {
+                    v["this"] = json!(true);
+                }
+                let what: Option<String> = r.get(4)?;
+                if let Some(payee) = r.get::<_, Option<String>>(6)?
+                    && what.as_ref() != Some(&payee)
+                {
+                    v["payee"] = json!(payee);
+                }
+                for (key, col) in [
+                    ("description", 4),
+                    ("date", 5),
+                    ("memo", 7),
+                    ("order", 8),
+                    ("reason", 9),
+                ] {
+                    if let Some(x) = r.get::<_, Option<String>>(col)?.filter(|x| !x.is_empty()) {
+                        v[key] = json!(x);
+                    }
+                }
+                if let Some(file) = r.get::<_, Option<String>>(10)? {
+                    v["source"] = json!(format!("{file} line {}", r.get::<_, i64>(11)?));
+                }
+                if let Some(o) = r.get::<_, Option<String>>(8)? {
+                    order = Some(o);
+                    refund |= r.get::<_, Option<String>>(9)?.is_some();
+                }
+                Ok(v)
+            })
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        let whole = match &order {
+            Some(o) if refund => format!("Refund, order {o}"),
+            Some(o) => format!("Order {o}"),
+            None => "Opening balance".to_string(),
+        };
+        let mut description = Value::Null;
+        for side in &mut sides {
+            if side.get("description").is_none() {
+                side["description"] = json!(whole);
+            }
+            if side.get("this").is_some() {
+                description = side["description"].clone();
+            }
+        }
+        entries.push(json!({
+            "date": date, "description": description, "amount": format_cents(cents),
+            "balance": format_cents(running), "sides": sides,
+        }));
+    }
+    Ok(
+        json!({ "account": account, "kind": kind, "until": until, "balance": format_cents(balance),
+               "months": months, "count": entries.len(), "offset": offset, "entries": entries }),
+    )
+}
+
 fn shop_spending(c: &Connection, args: &Value) -> Result<Value, String> {
     let (since, until) = range(args)?;
     let mut st = c
@@ -900,6 +1052,61 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_entries_explain_every_balance() {
+        let db = db::Db::open_in_memory();
+        db.conn
+            .execute_batch(
+                "INSERT INTO files (id, sha256, name, kind, status, received_at)
+                     VALUES (1, 'x', 'f.qfx', 'ofx', 'parsed', '2026-01-31T00:00:00Z');
+                 INSERT INTO accounts (id, akey, institution, acct_type, last4)
+                     VALUES (1, 'k1', 'CU', 'checking', '1111'), (2, 'k2', 'Bank', 'credit_card', '2222');
+                 INSERT INTO balances (account_id, as_of, ledger_cents, file_id)
+                     VALUES (1, '2026-02-28', 10000, 1);
+                 INSERT INTO txns (id, tid, account_id, date, amount_cents, payee, norm_payee, file_id, line, format, transfer)
+                     VALUES (1, 'aa', 1, '2026-02-02', -5399, 'PAY CARD', '', 1, 1, 'ofx', 1),
+                            (2, 'bb', 2, '2026-02-03', 5399, 'PAYMENT', '', 1, 2, 'ofx', 1),
+                            (3, 'cc', 2, '2026-01-03', -5399, 'RING', '', 1, 3, 'ofx', 0),
+                            (4, 'dd', 1, '2026-01-05', 700, 'FOUND', '', 1, 4, 'ofx', 0);
+                 INSERT INTO transfer_pairs VALUES (1, 2), (2, 1);
+                 INSERT INTO txn_labels VALUES (3, 'Doorbell plan');",
+            )
+            .unwrap();
+        crate::ledger::rebuild(&db.conn, &Default::default()).unwrap();
+        let get = |args: Value| ledger_entries(&db.conn, &args).unwrap();
+        let all = ledger(&db.conn, &json!({})).unwrap();
+        for a in all["accounts"].as_array().unwrap() {
+            let v = get(json!({ "account": a["account"], "kind": a["kind"] }));
+            assert_eq!(v["balance"], a["balance"]);
+            assert_eq!(v["entries"][0]["balance"], a["balance"], "{v}");
+            assert_eq!(v["count"], a["postings"]);
+        }
+        // Two accounts share this name.
+        let spent = get(json!({ "account": "Uncategorized", "kind": "expense" }));
+        let e = &spent["entries"][0];
+        assert_eq!(
+            (&e["description"], &e["amount"]),
+            (&json!("Doorbell plan"), &json!("53.99"))
+        );
+        assert_eq!(e["sides"][0]["payee"], "RING");
+        assert_eq!(e["sides"][0]["source"], "f.qfx line 3");
+        assert_eq!(e["sides"][1]["this"], true);
+        // One month, with the balance still counting what came before it.
+        let card = e["sides"][0]["account"].clone();
+        let feb = get(json!({ "account": card, "month": "2026-02" }));
+        assert_eq!(
+            (&feb["count"], &feb["entries"][0]["balance"]),
+            (&json!(1), &json!("0.00"))
+        );
+        assert_eq!(feb["months"].as_array().unwrap().len(), 2);
+        let jan = get(json!({ "account": card, "until": "2026-01-31" }));
+        assert_eq!(jan["balance"], "-53.99");
+        let opening = get(json!({ "account": "Opening balances" }));
+        assert_eq!(opening["entries"][0]["description"], "Opening balance");
+        assert_eq!(get(json!({ "account": "No such" }))["count"], 0);
+        assert!(ledger_entries(&db.conn, &json!({})).is_err());
+    }
 
     #[test]
     fn finds_amounts_and_both_sides_of_a_transfer() {

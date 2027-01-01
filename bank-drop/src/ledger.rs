@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS postings (
     refund_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS postings_date ON postings(date);
+CREATE INDEX IF NOT EXISTS postings_entry ON postings(entry);
 "#;
 
 struct Row {
