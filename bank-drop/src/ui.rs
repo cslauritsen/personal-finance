@@ -77,6 +77,7 @@ pub fn api(app: &App, name: &str, query: &str) -> Option<Result<Value, String>> 
         "files" => "list_files",
         "duplicates" => "list_possible_duplicates",
         "ledger" => "ledger",
+        "ledger_entries" => "ledger_entries",
         "shops" => "shop_spending",
         _ => return None,
     };
@@ -130,7 +131,7 @@ fn parse_query(q: &str) -> Result<Value, String> {
             continue;
         }
         let val = match k {
-            "month" | "since" | "until" | "account" | "category" | "text" | "status"
+            "month" | "since" | "until" | "account" | "kind" | "category" | "text" | "status"
             | "transfer_id" => json!(v),
             "limit" | "offset" => {
                 json!(

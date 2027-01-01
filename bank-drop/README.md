@@ -218,7 +218,7 @@ files that returns `shop::Parsed` (see `amazon.rs`) and a `[[shop]]` with its `c
 ## MCP tools
 
 `list_accounts`, `balance_history`, `coverage` (days covered and missing per account for a month),
-`list_transactions`, `summarize`, `compare_months`, `ledger`, `shop_spending`, `list_files`,
+`list_transactions`, `summarize`, `compare_months`, `ledger`, `ledger_entries`, `shop_spending`, `list_files`,
 `list_possible_duplicates`. Prompts: `monthly_review`, `subscription_check`.
 
 ## Web page
@@ -226,6 +226,9 @@ files that returns `shop::Parsed` (see `amazon.rs`) and a `[[shop]]` with its `c
 Open <http://localhost:1214/>. It reads `/api/...`, which returns what the MCP tools return,
 and it loads nothing from other sites. Untick a category to leave it out of the totals;
 `Card payments` and `Account transfers` start unticked, and the choice is kept in that browser.
+
+On the Ledger page, click an account for its entries with a running balance, and an entry for all
+its sides and the file each came from.
 
 The search box also takes an amount: `53.99` finds it in or out, `-53.99` only out, `+53.99`
 only in. A transfer names its other account; follow that link to see both sides together.
