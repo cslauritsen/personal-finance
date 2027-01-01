@@ -73,13 +73,15 @@ pub struct Refund {
 pub enum Parsed {
     /// The file's kind (each kind replaces only its own rows), and what was bought.
     Items(&'static str, Vec<Item>),
+    /// Whole receipts. A file can be one person's, so it replaces only the receipts in it.
+    Receipts(Vec<Item>),
     Refunds(Vec<Refund>),
     /// Order id, day, and whether the money went to a gift card.
     Destinations(Vec<(String, String, bool)>),
 }
 
 /// Stores one file. An export holds the full history, so it replaces what earlier ones of the
-/// same kind said about the days it covers. Returns (rows, first day, last day).
+/// same kind said about the days it covers; receipts replace only themselves. Returns (rows, first day, last day).
 pub fn import(
     conn: &mut Connection,
     file_id: i64,
@@ -89,19 +91,35 @@ pub fn import(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let err = |e: rusqlite::Error| e.to_string();
     let dates: Vec<&str> = match parsed {
-        Parsed::Items(_, v) => v.iter().map(|x| x.date.as_str()).collect(),
+        Parsed::Items(_, v) | Parsed::Receipts(v) => v.iter().map(|x| x.date.as_str()).collect(),
         Parsed::Refunds(v) => v.iter().map(|x| x.date.as_str()).collect(),
         Parsed::Destinations(v) => v.iter().map(|x| x.1.as_str()).collect(),
     };
     let first = dates.iter().min().copied().unwrap_or("").to_string();
     let last = dates.iter().max().copied().unwrap_or("").to_string();
     match parsed {
-        Parsed::Items(source, v) => {
-            tx.execute(
-                "DELETE FROM shop_items WHERE shop = ?1 AND source = ?2 AND date BETWEEN ?3 AND ?4",
-                params![shop, source, first, last],
-            )
-            .map_err(err)?;
+        Parsed::Items(..) | Parsed::Receipts(_) => {
+            let (source, v) = match parsed {
+                Parsed::Items(source, v) => {
+                    tx.execute(
+                        "DELETE FROM shop_items WHERE shop = ?1 AND source = ?2 AND date BETWEEN ?3 AND ?4",
+                        params![shop, source, first, last],
+                    )
+                    .map_err(err)?;
+                    (*source, v)
+                }
+                Parsed::Receipts(v) => {
+                    for x in v {
+                        tx.execute(
+                            "DELETE FROM shop_items WHERE shop = ?1 AND order_id = ?2",
+                            params![shop, x.order_id],
+                        )
+                        .map_err(err)?;
+                    }
+                    ("receipts", v)
+                }
+                _ => unreachable!(),
+            };
             for x in v {
                 tx.execute(
                     "INSERT INTO shop_items (shop, source, order_id, date, product, department, card, gift_card, amount_cents, file_id, line)

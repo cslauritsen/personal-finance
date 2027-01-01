@@ -289,7 +289,7 @@ async function transactions(params) {
         t.transfer && (t.transfer_account
           ? h("a", { class: "tag hover:underline", title: "Show both sides", href: link("transactions", { transfer_id: t.id }) }, `transfer ${cents(t.amount) < 0 ? "to" : "from"} ${t.transfer_account}`)
           : h("span", { class: "tag" }, "transfer")),
-        t.not_counted && h("span", { class: "tag", title: "Paid with someone else's card" }, "not in totals"),
+        t.not_counted && h("span", { class: "tag", title: "Paid with someone else's card, or no matching charge" }, "not in totals"),
         t.possible_duplicate && h("a", { class: "tag hover:underline", href: link("duplicates") }, "possible duplicate"),
         t.label && h("span", { class: "block text-xs text-muted" }, t.payee),
         t.memo && t.memo !== t.payee && h("span", { class: "block text-xs text-muted" }, t.memo)),
@@ -412,7 +412,7 @@ function entrySides(e, until) {
 async function shops(params) {
   const y = params.year;
   const d = await api("shops", y ? { since: `${y}-01-01`, until: `${y}-12-31` } : {});
-  if (!d.first_item) return [heading("Shops"), empty("No shop orders yet. Upload Order History.csv from Amazon's data export.")];
+  if (!d.first_item) return [heading("Shops"), empty("No shop orders yet. Upload Order History.csv from Amazon's data export, or your Costco receipts.")];
   const years = [["", "All years"]];
   for (let n = new Date().getFullYear(); n >= Number(d.first_item.slice(0, 4)); n--) years.push([String(n), String(n)]);
   return [heading("Shops", select("Year", years, y || "", (v) => { location.hash = link("shops", { year: v }); }), h("span", { class: "text-sm text-muted" }, `${money(cents(d.total))} net of refunds`)),
