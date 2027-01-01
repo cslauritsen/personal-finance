@@ -46,12 +46,19 @@ bank-drop health && echo ok
 ```
 
 If the binary or store is on an external drive, macOS asks to let `bank-drop` access files
-on a removable volume, and the server hangs until you click Allow. It may ask again after a
-rebuild, because the binary is only ad-hoc signed. To restart after reinstalling:
+on a removable volume, and the server hangs until you click Allow.
+
+macOS remembers that answer for one signature. `cargo install` signs only with the hash of the
+build, so it asks again after every rebuild. To update without that, run this in Terminal:
 
 ```
-launchctl kickstart -k gui/$(id -u)/com.example.bank-drop
+bank-drop/macos-install.sh
 ```
+
+It builds, signs, installs and restarts. The first run makes a self-signed certificate, `bank-drop
+local signing`, in your login keychain and signs every build with it. Click Always Allow when
+`codesign` asks for the key, then Allow once more for the drive. The certificate lasts ten years
+and isn't trusted for anything else. To undo it, delete it in Keychain Access.
 
 ## Commands
 
