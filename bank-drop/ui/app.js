@@ -179,8 +179,10 @@ function monthSection(data, month) {
 }
 
 function categoryCard(title, rows, side, month, out, redraw) {
-  const list = rows.filter((r) => r[side] !== 0).sort((a, b) => Math.abs(b[side]) - Math.abs(a[side]));
-  const top = Math.max(1, ...list.filter((r) => !out.has(r.category)).map((r) => Math.abs(r[side])));
+  // More refunded than spent is a negative amount, with no bar.
+  const value = (r) => (side === "out" ? -r.out : r.in);
+  const list = rows.filter((r) => r[side] !== 0).sort((a, b) => value(b) - value(a));
+  const top = Math.max(1, ...list.filter((r) => !out.has(r.category)).map(value));
   return h("div", { class: "card" },
     h("h3", { class: "text-sm font-medium" }, title),
     h("p", { class: "mb-2 text-xs text-muted" }, "Untick a category to leave it out of the totals."),
@@ -188,12 +190,12 @@ function categoryCard(title, rows, side, month, out, redraw) {
     h("ul", {}, list.map((r) => {
       const off = out.has(r.category);
       const bar = h("div", { class: `h-2 rounded-r ${side === "in" ? "bg-in" : "bg-out"}` });
-      bar.style.width = `${off ? 0 : Math.max(0.5, (Math.abs(r[side]) / top) * 100)}%`;
+      bar.style.width = `${off ? 0 : Math.max(0.5, (value(r) / top) * 100)}%`;
       return h("li", { class: "py-1.5 text-sm" },
         h("div", { class: "flex items-center gap-2" },
           h("input", { type: "checkbox", checked: !off, "aria-label": `Count ${r.category}`, onchange: (e) => { setLeftOut(r.category, !e.target.checked); redraw(); } }),
           h("a", { class: "min-w-0 flex-1 truncate hover:underline" + (off ? " text-muted" : ""), href: link("transactions", { month, category: r.category, transfers: "hide" }) }, r.category),
-          h("span", { class: "num" + (off ? " text-muted" : "") }, money(Math.abs(r[side])))),
+          h("span", { class: "num" + (off ? " text-muted" : "") }, money(value(r)))),
         h("div", { class: "mt-1 ml-5" }, bar));
     })));
 }

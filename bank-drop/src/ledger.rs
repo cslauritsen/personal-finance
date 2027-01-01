@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS postings (
     account TEXT NOT NULL,       -- an account of yours, or a category
     kind TEXT NOT NULL,          -- asset, liability, equity, clearing, income, expense
     amount_cents INTEGER NOT NULL,   -- positive is a debit
-    money_in INTEGER NOT NULL DEFAULT 0,  -- income/expense: shown under money in
+    money_in INTEGER NOT NULL DEFAULT 0,  -- a posting to an income account
     txn_id INTEGER,
     item_id INTEGER,
     refund_id INTEGER
@@ -404,8 +404,9 @@ pub fn rebuild(c: &Connection, profiles: &Profiles) -> Result<(), String> {
         } else {
             net.get(category).is_some_and(|n| *n > 0)
         };
+        // A refund lowers spending rather than adding to income, and the reverse.
         let src = Source {
-            money_in: r.cents > 0,
+            money_in: income,
             ..src
         };
         let kind = if income { "income" } else { "expense" };
@@ -707,7 +708,9 @@ mod tests {
                      (5, 'e', 2, '2026-01-13', 3700, 'THANK YOU', '', 1, 5, 'ofx'),
                      (6, 'f', 1, '2026-01-14', -900, 'OTHER CARD PAYMENT', '', 1, 6, 'ofx'),
                      (7, 'g', 2, '2026-01-25', -1234, 'AMAZON MKTPL', '', 1, 7, 'ofx'),
-                     (8, 'h', 2, '2026-01-26', -150, 'TEMU.COM', '', 1, 8, 'ofx');
+                     (8, 'h', 2, '2026-01-26', -150, 'TEMU.COM', '', 1, 8, 'ofx'),
+                     (9, 'i', 2, '2026-01-27', -5000, 'GROCER', '', 1, 9, 'ofx'),
+                     (10, 'j', 2, '2026-01-28', 1000, 'GROCER', '', 1, 10, 'ofx');
                  INSERT INTO shop_items (shop, source, order_id, date, product, department, card, gift_card, amount_cents, file_id, line) VALUES
                      ('Amazon', 'orders', 'old', '2019-01-01', 'Old', 'Kitchen', '', 0, 9900, 1, 1),
                      ('Amazon', 'orders', 'A', '2026-01-05', 'Pan', 'Kitchen', '9', 0, 3000, 1, 2),
@@ -724,6 +727,7 @@ mod tests {
             .unwrap();
         let p: Profiles = toml::from_str(
             "[[category]]\nname = \"Card payments\"\ncontains = [\"CARD PAYMENT\"]\ntransfer = true\n\
+             [[category]]\nname = \"Groceries\"\ncontains = [\"GROCER\"]\n\
              [[shop]]\nname = \"Amazon\"\ncards = { \"9\" = \"2222\" }\nnot_mine = [\"7\"]\n\
              [shop.departments]\nHealth = \"Health & beauty\"\n\
              [[shop]]\nname = \"Temu\"\ncharges = [\"TEMU\"]\n",
@@ -750,6 +754,16 @@ mod tests {
         .unwrap()
         .into_iter()
         .collect();
+        assert_eq!(got["Groceries"], 4000);
+        let refund_in: bool = db
+            .conn
+            .query_row(
+                "SELECT money_in FROM postings WHERE txn_id = 10 AND account = 'Groceries'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!refund_in, "a refund is less spent, not money in");
         assert_eq!(got["Checking 1111 (CU)"], 10000, "the bank's own balance");
         assert_eq!(got["Amazon clearing"], 0);
         assert_eq!(got["Kitchen"], 3000 + 9900, "older purchases count too");

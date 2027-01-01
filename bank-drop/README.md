@@ -155,7 +155,8 @@ of transactions. CSV files have none. After upgrading, run `rebuild` once to pic
 balances in files you already uploaded.
 
 Transfers between your own accounts (equal and opposite amounts, different accounts, within
-3 days) are marked and kept out of income and spending.
+3 days) are marked and kept out of income and spending. Rows that name each other's account
+(`To Share 0007`) are paired first.
 
 ## Ledger
 
@@ -165,6 +166,8 @@ worked out again after each import or settings change, so there is nothing in it
 
 - A transfer between your own accounts touches no category. For payments whose other side isn't
   uploaded, set `transfer = true` on the `[[category]]`; they are then never spending.
+- A category is income if more came in than went out over all your data, else spending. A refund
+  lowers spending; it isn't income.
 - Each account opens with the bank's reported balance less the rows up to that day.
 
 ### Shops
